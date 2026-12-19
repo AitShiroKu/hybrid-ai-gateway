@@ -155,3 +155,7 @@ docker compose config -q
 ### Live-TCP vs. Docker Verification Note
 
 When the host Docker daemon is offline (no `docker.sock` and no local `postgres`/`redis-server`), `tests/e2e/` runs live-TCP end-to-end tests against the compiled `gateway-rust` binary, real `control-plane` Elysia app, real `workers` modules, real local HTTP forward proxies, real mock upstreams (`openai`, `anthropic`, `xingchi`), and a RESP2 mock Redis (`tests/mocks/mock-redis.ts`) executing the real `budget_hold.lua` and `budget_settle.lua` scripts via `luajit`, paired with in-memory repositories. Before production deployment, run `docker compose up -d postgres redis`, apply `packages/db` migrations, and re-run integration checks against live PostgreSQL 16 and Redis 7.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
