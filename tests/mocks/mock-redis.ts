@@ -27,7 +27,21 @@ interface LuaRunOutput {
   error?: string;
   kv?: Record<string, string>;
   hashes?: Record<string, Record<string, string>>;
+  zsets?: Record<string, Record<string, number>>;
   ttls?: Record<string, number>;
+}
+
+function parseZSetBound(raw: string): { value: number; exclusive: boolean } {
+  const lower = raw.toLowerCase();
+  if (lower === "-inf") return { value: -Infinity, exclusive: false };
+  if (lower === "+inf" || lower === "inf") return { value: Infinity, exclusive: false };
+  const exclusive = raw.startsWith("(");
+  const numStr = exclusive ? raw.slice(1) : raw;
+  const value = Number(numStr);
+  if (Number.isNaN(value)) {
+    throw new Error("ERR min or max is not a float");
+  }
+  return { value, exclusive };
 }
 
 function encodeSimpleString(s: string): Buffer {
@@ -160,6 +174,7 @@ export class MockRedisServer {
   readonly server: net.Server;
   readonly kv = new Map<string, string>();
   readonly hashes = new Map<string, Map<string, string>>();
+  readonly zsets = new Map<string, Map<string, number>>();
   readonly expiryMs = new Map<string, number>();
   readonly streams = new Map<string, MockStreamEntry[]>();
   readonly published: PublishedMessage[] = [];
@@ -208,6 +223,7 @@ export class MockRedisServer {
   reset(): void {
     this.kv.clear();
     this.hashes.clear();
+    this.zsets.clear();
     this.expiryMs.clear();
     this.streams.clear();
     this.streamSeq.clear();
@@ -223,6 +239,13 @@ export class MockRedisServer {
     return Object.fromEntries(map.entries());
   }
 
+  getZSetSnapshot(key: string): Record<string, number> {
+    this.evictIfExpired(key);
+    const map = this.zsets.get(key);
+    if (!map) return {};
+    return Object.fromEntries(map.entries());
+  }
+
   getStringSnapshot(key: string): string | null {
     this.evictIfExpired(key);
     return this.kv.get(key) ?? null;
@@ -234,6 +257,7 @@ export class MockRedisServer {
 
   setString(key: string, value: string, ttlSeconds?: number): void {
     this.hashes.delete(key);
+    this.zsets.delete(key);
     this.kv.set(key, value);
     if (ttlSeconds && ttlSeconds > 0) {
       this.expiryMs.set(key, Date.now() + ttlSeconds * 1000);
@@ -244,6 +268,7 @@ export class MockRedisServer {
 
   setHash(key: string, fields: Record<string, string>): void {
     this.kv.delete(key);
+    this.zsets.delete(key);
     const map = this.hashes.get(key) ?? new Map<string, string>();
     for (const [k, v] of Object.entries(fields)) {
       map.set(k, v);
@@ -270,18 +295,23 @@ export class MockRedisServer {
     return delivered;
   }
 
+  private keyExists(key: string): boolean {
+    return this.kv.has(key) || this.hashes.has(key) || this.zsets.has(key);
+  }
+
   private evictIfExpired(key: string): void {
     const exp = this.expiryMs.get(key);
     if (exp !== undefined && Date.now() >= exp) {
       this.kv.delete(key);
       this.hashes.delete(key);
+      this.zsets.delete(key);
       this.expiryMs.delete(key);
     }
   }
 
   private ttlSecondsOf(key: string): number {
     this.evictIfExpired(key);
-    if (!this.kv.has(key) && !this.hashes.has(key)) return -2;
+    if (!this.keyExists(key)) return -2;
     const exp = this.expiryMs.get(key);
     if (exp === undefined) return -1;
     return Math.max(0, Math.ceil((exp - Date.now()) / 1000));
@@ -328,6 +358,7 @@ export class MockRedisServer {
     // Snapshot only keys referenced + purge expired ones first
     const kvObj: Record<string, string> = {};
     const hashesObj: Record<string, Record<string, string>> = {};
+    const zsetsObj: Record<string, Record<string, number>> = {};
     const ttlsObj: Record<string, number> = {};
 
     for (const k of keys) {
@@ -335,6 +366,9 @@ export class MockRedisServer {
       if (this.kv.has(k)) kvObj[k] = this.kv.get(k)!;
       if (this.hashes.has(k)) {
         hashesObj[k] = Object.fromEntries(this.hashes.get(k)!.entries());
+      }
+      if (this.zsets.has(k)) {
+        zsetsObj[k] = Object.fromEntries(this.zsets.get(k)!.entries());
       }
       const exp = this.expiryMs.get(k);
       if (exp !== undefined) {
@@ -348,6 +382,7 @@ export class MockRedisServer {
       argv,
       kv: kvObj,
       hashes: hashesObj,
+      zsets: zsetsObj,
       ttls: ttlsObj,
     });
 
@@ -375,17 +410,32 @@ export class MockRedisServer {
     }
 
     // Apply mutated state atomically back into MockRedisServer
+    const nextKvMap = parsed.kv && !Array.isArray(parsed.kv) ? parsed.kv : {};
+    const nextHashesMap =
+      parsed.hashes && !Array.isArray(parsed.hashes) ? parsed.hashes : {};
+    const nextZsetsMap =
+      parsed.zsets && !Array.isArray(parsed.zsets) ? parsed.zsets : {};
+    const nextTtlsMap =
+      parsed.ttls && !Array.isArray(parsed.ttls) ? parsed.ttls : {};
+
     const touched = new Set<string>([
       ...keys,
-      ...Object.keys(parsed.kv ?? {}),
-      ...Object.keys(parsed.hashes ?? {}),
+      ...Object.keys(nextKvMap),
+      ...Object.keys(nextHashesMap),
+      ...Object.keys(nextZsetsMap),
     ]);
     for (const k of touched) {
-      const nextStr = parsed.kv?.[k];
-      const nextHash = parsed.hashes?.[k];
+      const nextStr = nextKvMap[k];
+      const nextHash = nextHashesMap[k];
+      const nextZSetRaw = nextZsetsMap[k];
+      const nextZSet =
+        nextZSetRaw && !Array.isArray(nextZSetRaw) && Object.keys(nextZSetRaw).length > 0
+          ? nextZSetRaw
+          : undefined;
       if (nextStr !== undefined) {
         this.kv.set(k, String(nextStr));
         this.hashes.delete(k);
+        this.zsets.delete(k);
       } else if (nextHash !== undefined) {
         this.hashes.set(
           k,
@@ -394,13 +444,28 @@ export class MockRedisServer {
           ),
         );
         this.kv.delete(k);
+        this.zsets.delete(k);
+      } else if (nextZSet !== undefined) {
+        this.zsets.set(
+          k,
+          new Map(
+            Object.entries(nextZSet).map(([member, score]) => [member, Number(score)]),
+          ),
+        );
+        this.kv.delete(k);
+        this.hashes.delete(k);
       } else if (keys.includes(k)) {
         this.kv.delete(k);
         this.hashes.delete(k);
+        this.zsets.delete(k);
         this.expiryMs.delete(k);
       }
-      const ttl = parsed.ttls?.[k];
-      if (typeof ttl === "number" && ttl > 0 && (nextStr !== undefined || nextHash !== undefined)) {
+      const ttl = nextTtlsMap[k];
+      if (
+        typeof ttl === "number" &&
+        ttl > 0 &&
+        (nextStr !== undefined || nextHash !== undefined || nextZSet !== undefined)
+      ) {
         this.expiryMs.set(k, now + ttl * 1000);
       }
     }
@@ -461,7 +526,7 @@ export class MockRedisServer {
           }
         }
         this.evictIfExpired(key);
-        if (nx && (this.kv.has(key) || this.hashes.has(key))) {
+        if (nx && this.keyExists(key)) {
           return encodeBulkString(null);
         }
         this.setString(key, val, ttlSeconds);
@@ -486,7 +551,9 @@ export class MockRedisServer {
         for (let i = 1; i < args.length; i++) {
           const key = args[i]!;
           this.evictIfExpired(key);
-          if (this.kv.delete(key) || this.hashes.delete(key)) {
+          const deleted =
+            this.kv.delete(key) || this.hashes.delete(key) || this.zsets.delete(key);
+          if (deleted) {
             this.expiryMs.delete(key);
             count += 1;
           }
@@ -498,7 +565,7 @@ export class MockRedisServer {
         for (let i = 1; i < args.length; i++) {
           const key = args[i]!;
           this.evictIfExpired(key);
-          if (this.kv.has(key) || this.hashes.has(key)) count += 1;
+          if (this.keyExists(key)) count += 1;
         }
         return encodeInt(count);
       }
@@ -506,7 +573,7 @@ export class MockRedisServer {
         const key = args[1] ?? "";
         const ttl = Number.parseInt(args[2] ?? "0", 10);
         this.evictIfExpired(key);
-        if (!this.kv.has(key) && !this.hashes.has(key)) return encodeInt(0);
+        if (!this.keyExists(key)) return encodeInt(0);
         this.expiryMs.set(key, Date.now() + ttl * 1000);
         return encodeInt(1);
       }
@@ -555,6 +622,7 @@ export class MockRedisServer {
         const key = args[1] ?? "";
         this.evictIfExpired(key);
         this.kv.delete(key);
+        this.zsets.delete(key);
         const h = this.hashes.get(key) ?? new Map<string, string>();
         let added = 0;
         for (let i = 2; i + 1 < args.length; i += 2) {
@@ -572,6 +640,7 @@ export class MockRedisServer {
         const fv = args[3] ?? "";
         this.evictIfExpired(key);
         this.kv.delete(key);
+        this.zsets.delete(key);
         const h = this.hashes.get(key) ?? new Map<string, string>();
         if (h.has(fk)) return encodeInt(0);
         h.set(fk, fv);
@@ -584,11 +653,99 @@ export class MockRedisServer {
         const delta = BigInt(args[3] ?? "0");
         this.evictIfExpired(key);
         this.kv.delete(key);
+        this.zsets.delete(key);
         const h = this.hashes.get(key) ?? new Map<string, string>();
         const next = BigInt(h.get(fk) ?? "0") + delta;
         h.set(fk, next.toString());
         this.hashes.set(key, h);
         return encodeInt(next);
+      }
+
+      case "ZADD": {
+        const key = args[1] ?? "";
+        this.evictIfExpired(key);
+        this.kv.delete(key);
+        this.hashes.delete(key);
+        const z = this.zsets.get(key) ?? new Map<string, number>();
+        let added = 0;
+        for (let i = 2; i + 1 < args.length; i += 2) {
+          const score = Number(args[i]);
+          if (Number.isNaN(score)) {
+            return encodeError("ERR value is not a valid float");
+          }
+          const member = args[i + 1]!;
+          if (!z.has(member)) added += 1;
+          z.set(member, score);
+        }
+        if (z.size > 0) this.zsets.set(key, z);
+        return encodeInt(added);
+      }
+      case "ZREM": {
+        const key = args[1] ?? "";
+        this.evictIfExpired(key);
+        const z = this.zsets.get(key);
+        if (!z) return encodeInt(0);
+        let removed = 0;
+        for (let i = 2; i < args.length; i++) {
+          if (z.delete(args[i]!)) removed += 1;
+        }
+        if (z.size === 0) {
+          this.zsets.delete(key);
+          this.expiryMs.delete(key);
+        }
+        return encodeInt(removed);
+      }
+      case "ZSCORE": {
+        const key = args[1] ?? "";
+        const member = args[2] ?? "";
+        this.evictIfExpired(key);
+        const score = this.zsets.get(key)?.get(member);
+        return encodeBulkString(score === undefined ? null : String(score));
+      }
+      case "ZCARD": {
+        const key = args[1] ?? "";
+        this.evictIfExpired(key);
+        return encodeInt(this.zsets.get(key)?.size ?? 0);
+      }
+      case "ZRANGEBYSCORE": {
+        const key = args[1] ?? "";
+        const minRaw = args[2] ?? "-inf";
+        const maxRaw = args[3] ?? "+inf";
+        this.evictIfExpired(key);
+        let minBound: { value: number; exclusive: boolean };
+        let maxBound: { value: number; exclusive: boolean };
+        try {
+          minBound = parseZSetBound(minRaw);
+          maxBound = parseZSetBound(maxRaw);
+        } catch (err) {
+          return encodeError(err instanceof Error ? err.message : "ERR min or max is not a float");
+        }
+        let offset = 0;
+        let limitCount = -1;
+        for (let i = 4; i < args.length; i++) {
+          const tok = (args[i] ?? "").toUpperCase();
+          if (tok === "LIMIT") {
+            offset = Number.parseInt(args[i + 1] ?? "0", 10);
+            limitCount = Number.parseInt(args[i + 2] ?? "0", 10);
+            i += 2;
+          } else {
+            return encodeError(`ERR unsupported ZRANGEBYSCORE option '${tok}'`);
+          }
+        }
+        const z = this.zsets.get(key);
+        if (!z || limitCount === 0 || offset < 0) {
+          return encodeArray([]);
+        }
+        const entries = [...z.entries()]
+          .filter(([, score]) => {
+            const geMin = minBound.exclusive ? score > minBound.value : score >= minBound.value;
+            const leMax = maxBound.exclusive ? score < maxBound.value : score <= maxBound.value;
+            return geMin && leMax;
+          })
+          .sort((a, b) => (a[1] !== b[1] ? a[1] - b[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+        const sliced =
+          limitCount > 0 ? entries.slice(offset, offset + limitCount) : entries.slice(offset);
+        return encodeArray(sliced.map(([member]) => encodeBulkString(member)));
       }
 
       case "SUBSCRIBE": {

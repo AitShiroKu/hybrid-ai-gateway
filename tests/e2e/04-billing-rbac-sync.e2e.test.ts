@@ -59,6 +59,7 @@ describe("E2E 04 — Idempotent Billing (Stripe + PromptPay), RBAC, 1-Click Sync
     gatewayPublicUrl: "https://gw.example.test",
   });
   const slipAmounts = new Map<string, bigint>();
+  const slipReceivers = new Map<string, string | null>();
 
   const testPromptPayProvider: PaymentProvider = {
     name: "mock",
@@ -76,7 +77,9 @@ describe("E2E 04 — Idempotent Billing (Stripe + PromptPay), RBAC, 1-Click Sync
         verified: true,
         slipReference,
         amountSatang: slipAmounts.get(slipReference) ?? expectedAmountSatang,
-        receiverId: config.promptPayReceiverId,
+        receiverId: slipReceivers.has(slipReference)
+          ? slipReceivers.get(slipReference)!
+          : config.promptPayReceiverId,
         reason: null,
       };
     },
@@ -177,7 +180,15 @@ describe("E2E 04 — Idempotent Billing (Stripe + PromptPay), RBAC, 1-Click Sync
     const eventBody = JSON.stringify({
       id: "evt_stripe_e2e_001",
       type: "checkout.session.completed",
-      data: { object: { id: "cs_1", metadata: { order_id: order.id } } },
+      data: {
+        object: {
+          id: "cs_1",
+          payment_status: "paid",
+          amount_total: 1250,
+          currency: "usd",
+          metadata: { order_id: order.id },
+        },
+      },
     });
     const nowSec = Math.floor(Date.now() / 1000);
 
@@ -237,6 +248,78 @@ describe("E2E 04 — Idempotent Billing (Stripe + PromptPay), RBAC, 1-Click Sync
 
     const bal = mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId));
     expect(BigInt(bal.available_micro!)).toBe(12_500_000n);
+    assertDoubleEntryInvariant();
+  });
+
+  test("Stripe webhook ignores unpaid sessions and rejects amount_total mismatch with 422 AMOUNT_MISMATCH", async () => {
+    const startBalance = await billingRepo.getTeamBalanceMicro(teamId);
+    const createRes = await fetch(`${cpUrl}/api/billing/topup/stripe`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        amount_cents: 2500,
+        idempotency_key: "stripe-idem-regression-0001",
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { order } = (await createRes.json()) as { order: { id: string } };
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. Unpaid checkout.session.completed -> ignored, balance untouched
+    const unpaidBody = JSON.stringify({
+      id: "evt_stripe_unpaid_001",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_unpaid_1",
+          payment_status: "unpaid",
+          amount_total: 2500,
+          currency: "usd",
+          metadata: { order_id: order.id },
+        },
+      },
+    });
+    const unpaidRes = await fetch(`${cpUrl}/api/billing/webhooks/stripe`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Stripe-Signature": signStripeHeader(unpaidBody, config.stripeWebhookSecret, nowSec),
+      },
+      body: unpaidBody,
+    });
+    expect(unpaidRes.status).toBe(200);
+    expect(await unpaidRes.json()).toEqual({ received: true, ignored: true });
+    expect(await billingRepo.getTeamBalanceMicro(teamId)).toBe(startBalance);
+
+    // 2. Paid session with mismatched amount_total -> 422 AMOUNT_MISMATCH
+    const mismatchBody = JSON.stringify({
+      id: "evt_stripe_mismatch_001",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_mismatch_1",
+          payment_status: "paid",
+          amount_total: 2499,
+          currency: "usd",
+          metadata: { order_id: order.id },
+        },
+      },
+    });
+    const mismatchRes = await fetch(`${cpUrl}/api/billing/webhooks/stripe`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Stripe-Signature": signStripeHeader(mismatchBody, config.stripeWebhookSecret, nowSec),
+      },
+      body: mismatchBody,
+    });
+    expect(mismatchRes.status).toBe(422);
+    const mismatchJson = (await mismatchRes.json()) as { error: { code: string } };
+    expect(mismatchJson.error.code).toBe("AMOUNT_MISMATCH");
+    expect(await billingRepo.getTeamBalanceMicro(teamId)).toBe(startBalance);
     assertDoubleEntryInvariant();
   });
 
@@ -410,6 +493,78 @@ describe("E2E 04 — Idempotent Billing (Stripe + PromptPay), RBAC, 1-Click Sync
 
     const finalBal = await billingRepo.getTeamBalanceMicro(teamId);
     expect(finalBal).toBe(startBalance + expectedMicro1 + 2_850_000n);
+    assertDoubleEntryInvariant();
+  });
+
+  test("PromptPay slip verification rejects mismatched receiverId with 422 RECEIVER_MISMATCH and expired pending orders with 422 ORDER_EXPIRED", async () => {
+    const startBalance = await billingRepo.getTeamBalanceMicro(teamId);
+
+    // Order A: mismatched receiverId -> 422 RECEIVER_MISMATCH
+    const createA = await fetch(`${cpUrl}/api/billing/topup/promptpay`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        amount_satang: 15000,
+        idempotency_key: "pp-idem-recv-mismatch-0001",
+      }),
+    });
+    expect(createA.status).toBe(201);
+    const ppA = (await createA.json()) as { order: { id: string } };
+
+    slipReceivers.set("SLIP-WRONG-RECV", "0899999999");
+    const badRecvRes = await fetch(
+      `${cpUrl}/api/billing/topup/promptpay/${ppA.order.id}/verify-slip`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-WRONG-RECV" }),
+      },
+    );
+    expect(badRecvRes.status).toBe(422);
+    const badRecvJson = (await badRecvRes.json()) as { error: { code: string } };
+    expect(badRecvJson.error.code).toBe("RECEIVER_MISMATCH");
+    expect(await billingRepo.getTeamBalanceMicro(teamId)).toBe(startBalance);
+
+    // Order B: expiresAt <= nowMs() while status is still "pending" -> 422 ORDER_EXPIRED
+    const createB = await fetch(`${cpUrl}/api/billing/topup/promptpay`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        amount_satang: 15000,
+        idempotency_key: "pp-idem-expired-pending-0001",
+      }),
+    });
+    expect(createB.status).toBe(201);
+    const ppB = (await createB.json()) as { order: { id: string } };
+    const storedB = billingRepo.orders.get(ppB.order.id)!;
+    expect(storedB.status).toBe("pending");
+    storedB.expiresAt = new Date(Date.now() - 1000);
+
+    const expRes = await fetch(
+      `${cpUrl}/api/billing/topup/promptpay/${ppB.order.id}/verify-slip`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-AFTER-EXPIRY" }),
+      },
+    );
+    expect(expRes.status).toBe(422);
+    const expJson = (await expRes.json()) as { error: { code: string } };
+    expect(expJson.error.code).toBe("ORDER_EXPIRED");
+    expect(billingRepo.orders.get(ppB.order.id)!.status).toBe("expired");
+    expect(await billingRepo.getTeamBalanceMicro(teamId)).toBe(startBalance);
     assertDoubleEntryInvariant();
   });
 

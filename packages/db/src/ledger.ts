@@ -126,8 +126,40 @@ export interface PostJournalResult {
 }
 
 /**
+ * Checks whether an error (or nested `.cause`, up to depth 4) is a PostgreSQL
+ * unique violation (`23505`) on the ledger idempotency unique index.
+ * Minimal driver errors carrying `23505` without constraint metadata match.
+ */
+export function isIdempotencyUniqueViolation(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth <= 4; depth++) {
+    if (typeof current !== "object" || current === null) {
+      return false;
+    }
+    const record = current as Record<string, unknown>;
+    if (record.code === "23505") {
+      const constraint =
+        typeof record.constraint_name === "string"
+          ? record.constraint_name
+          : typeof record.constraint === "string"
+            ? record.constraint
+            : undefined;
+      if (constraint !== undefined) {
+        return (
+          constraint === "ledger_entries_idem_line_uidx" ||
+          constraint.includes("idem")
+        );
+      }
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
+}
+
+/**
  * Atomically posts a balanced double-entry journal and updates affected credit_accounts.
- * Short-circuits cleanly if idempotencyKey was already posted.
+ * Short-circuits cleanly if idempotencyKey was already posted, including on concurrent 23505 races.
  */
 export async function postDoubleEntryJournal(
   db: Database,
@@ -135,100 +167,123 @@ export async function postDoubleEntryJournal(
 ): Promise<PostJournalResult> {
   const { totalDebitsMicro } = validateJournalLines(input);
 
-  return db.transaction(async (tx) => {
-    const existing = await tx
-      .select({ journalId: ledgerEntries.journalId })
-      .from(ledgerEntries)
-      .where(
-        and(
-          eq(ledgerEntries.idempotencyKey, input.idempotencyKey),
-          eq(ledgerEntries.lineNo, 0),
-        ),
-      )
-      .limit(1);
+  try {
+    return await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ journalId: ledgerEntries.journalId })
+        .from(ledgerEntries)
+        .where(
+          and(
+            eq(ledgerEntries.idempotencyKey, input.idempotencyKey),
+            eq(ledgerEntries.lineNo, 0),
+          ),
+        )
+        .limit(1);
 
-    if (existing.length > 0) {
+      if (existing.length > 0) {
+        return {
+          journalId: existing[0]!.journalId,
+          duplicate: true,
+          totalMicro: totalDebitsMicro,
+          updatedBalances: {},
+        };
+      }
+
+      const journalId = input.journalId ?? randomUUID();
+
+      // Lock involved accounts in deterministic ID order to avoid deadlocks.
+      const accountIds = [
+        ...new Set(input.lines.map((l) => l.creditAccountId)),
+      ].sort();
+      const accounts = await tx
+        .select()
+        .from(creditAccounts)
+        .where(inArray(creditAccounts.id, accountIds))
+        .orderBy(creditAccounts.id)
+        .for("update");
+
+      const accountMap = new Map(accounts.map((a) => [a.id, a]));
+      for (const id of accountIds) {
+        if (!accountMap.has(id)) {
+          throw new LedgerInvariantError(`Credit account not found: ${id}`);
+        }
+      }
+
+      await tx.insert(ledgerEntries).values(
+        input.lines.map((line, lineNo) => ({
+          journalId,
+          idempotencyKey: input.idempotencyKey,
+          lineNo,
+          creditAccountId: line.creditAccountId,
+          teamId: line.teamId ?? null,
+          direction: line.direction,
+          amountMicro: line.amountMicro,
+          entryType: line.entryType,
+          referenceType: line.referenceType ?? null,
+          referenceId: line.referenceId ?? null,
+          description: line.description ?? null,
+          metadata: line.metadata ?? {},
+        })),
+      );
+
+      const deltas = new Map<string, bigint>();
+      for (const line of input.lines) {
+        const account = accountMap.get(line.creditAccountId)!;
+        const delta = signedBalanceDeltaMicro(
+          account.accountType,
+          line.direction,
+          line.amountMicro,
+        );
+        deltas.set(
+          account.id,
+          (deltas.get(account.id) ?? 0n) + delta,
+        );
+      }
+
+      const updatedBalances: Record<string, bigint> = {};
+      for (const accountId of accountIds) {
+        const delta = deltas.get(accountId) ?? 0n;
+        const [updated] = await tx
+          .update(creditAccounts)
+          .set({
+            balanceMicro: sql`${creditAccounts.balanceMicro} + ${delta}`,
+            version: sql`${creditAccounts.version} + 1`,
+            updatedAt: new Date(),
+          })
+          .where(eq(creditAccounts.id, accountId))
+          .returning({ balanceMicro: creditAccounts.balanceMicro });
+        if (updated) {
+          updatedBalances[accountId] = updated.balanceMicro;
+        }
+      }
+
       return {
-        journalId: existing[0]!.journalId,
+        journalId,
+        duplicate: false,
+        totalMicro: totalDebitsMicro,
+        updatedBalances,
+      };
+    });
+  } catch (err) {
+    if (isIdempotencyUniqueViolation(err)) {
+      const existing = await db
+        .select({ journalId: ledgerEntries.journalId })
+        .from(ledgerEntries)
+        .where(
+          and(
+            eq(ledgerEntries.idempotencyKey, input.idempotencyKey),
+            eq(ledgerEntries.lineNo, 0),
+          ),
+        )
+        .limit(1);
+
+      return {
+        journalId: existing[0]?.journalId ?? "",
         duplicate: true,
         totalMicro: totalDebitsMicro,
         updatedBalances: {},
       };
     }
-
-    const journalId = input.journalId ?? randomUUID();
-
-    // Lock involved accounts in deterministic ID order to avoid deadlocks.
-    const accountIds = [
-      ...new Set(input.lines.map((l) => l.creditAccountId)),
-    ].sort();
-    const accounts = await tx
-      .select()
-      .from(creditAccounts)
-      .where(inArray(creditAccounts.id, accountIds))
-      .orderBy(creditAccounts.id)
-      .for("update");
-
-    const accountMap = new Map(accounts.map((a) => [a.id, a]));
-    for (const id of accountIds) {
-      if (!accountMap.has(id)) {
-        throw new LedgerInvariantError(`Credit account not found: ${id}`);
-      }
-    }
-
-    await tx.insert(ledgerEntries).values(
-      input.lines.map((line, lineNo) => ({
-        journalId,
-        idempotencyKey: input.idempotencyKey,
-        lineNo,
-        creditAccountId: line.creditAccountId,
-        teamId: line.teamId ?? null,
-        direction: line.direction,
-        amountMicro: line.amountMicro,
-        entryType: line.entryType,
-        referenceType: line.referenceType ?? null,
-        referenceId: line.referenceId ?? null,
-        description: line.description ?? null,
-        metadata: line.metadata ?? {},
-      })),
-    );
-
-    const deltas = new Map<string, bigint>();
-    for (const line of input.lines) {
-      const account = accountMap.get(line.creditAccountId)!;
-      const delta = signedBalanceDeltaMicro(
-        account.accountType,
-        line.direction,
-        line.amountMicro,
-      );
-      deltas.set(
-        account.id,
-        (deltas.get(account.id) ?? 0n) + delta,
-      );
-    }
-
-    const updatedBalances: Record<string, bigint> = {};
-    for (const accountId of accountIds) {
-      const delta = deltas.get(accountId) ?? 0n;
-      const [updated] = await tx
-        .update(creditAccounts)
-        .set({
-          balanceMicro: sql`${creditAccounts.balanceMicro} + ${delta}`,
-          version: sql`${creditAccounts.version} + 1`,
-          updatedAt: new Date(),
-        })
-        .where(eq(creditAccounts.id, accountId))
-        .returning({ balanceMicro: creditAccounts.balanceMicro });
-      if (updated) {
-        updatedBalances[accountId] = updated.balanceMicro;
-      }
-    }
-
-    return {
-      journalId,
-      duplicate: false,
-      totalMicro: totalDebitsMicro,
-      updatedBalances,
-    };
-  });
+    throw err;
+  }
 }

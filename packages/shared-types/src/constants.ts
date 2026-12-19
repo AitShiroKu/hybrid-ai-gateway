@@ -115,4 +115,13 @@ export const BUDGET_SETTLE_ERROR_CODES = [
 ] as const;
 export type BudgetSettleErrorCode = (typeof BUDGET_SETTLE_ERROR_CODES)[number];
 
+export const BUDGET_RELEASE_EXPIRED_ERROR_CODES = [
+  "NOT_EXPIRED",
+  "HOLD_NOT_FOUND",
+  "HOLD_MISMATCH",
+  "INVALID_ARGUMENT",
+] as const;
+export type BudgetReleaseExpiredErrorCode =
+  (typeof BUDGET_RELEASE_EXPIRED_ERROR_CODES)[number];
+
 export const SECRET_ENC_PREFIX = "enc:v1:";

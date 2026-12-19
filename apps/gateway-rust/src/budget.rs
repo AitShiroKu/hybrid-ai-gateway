@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 use crate::config_cache::ConfigCache;
 use crate::error::GatewayError;
 use crate::types::{
-    minute_bucket_from_ms, now_epoch_ms, redis_key_hold, redis_key_key_spend, redis_key_rl_rpm,
-    redis_key_rl_tpm, redis_key_team_balance, redis_key_vkey, ModelPricingMicro, VirtualKeyCache,
-    VirtualKeyStatus,
+    minute_bucket_from_ms, now_epoch_ms, redis_key_hold, redis_key_holds_expiring,
+    redis_key_key_spend, redis_key_rl_rpm, redis_key_rl_tpm, redis_key_team_balance,
+    redis_key_vkey, ModelPricingMicro, VirtualKeyCache, VirtualKeyStatus,
 };
 
 pub const BUDGET_HOLD_LUA: &str = include_str!("../../../packages/shared-types/lua/budget_hold.lua");
@@ -247,6 +247,7 @@ impl BudgetBackend for RedisBudgetBackend {
                 .key(redis_key_hold(&req.hold_id))
                 .key(redis_key_rl_rpm(&req.virtual_key_id, bucket))
                 .key(redis_key_rl_tpm(&req.virtual_key_id, bucket))
+                .key(redis_key_holds_expiring())
                 .arg(&req.model_requested)
                 .arg(req.hold_amount_micro.max(0).to_string())
                 .arg(req.estimated_tokens.to_string())
@@ -254,7 +255,8 @@ impl BudgetBackend for RedisBudgetBackend {
                 .arg(req.hold_ttl_seconds.to_string())
                 .arg(&req.team_id)
                 .arg(&req.virtual_key_id)
-                .arg(req.rl_ttl_seconds.to_string());
+                .arg(req.rl_ttl_seconds.to_string())
+                .arg(&req.hold_id);
 
             let res: redis::Value = inv
                 .invoke_async(&mut *conn)
@@ -306,9 +308,11 @@ impl BudgetBackend for RedisBudgetBackend {
             inv.key(redis_key_hold(&hold_id))
                 .key(redis_key_team_balance(&team_id))
                 .key(redis_key_key_spend(&virtual_key_id))
+                .key(redis_key_holds_expiring())
                 .arg(actual_cost_micro.max(0).to_string())
                 .arg(&team_id)
-                .arg(&virtual_key_id);
+                .arg(&virtual_key_id)
+                .arg(&hold_id);
 
             let res: redis::Value = inv
                 .invoke_async(&mut *conn)

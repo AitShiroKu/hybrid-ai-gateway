@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import Redis from "ioredis";
 import { loadLuaScript, RedisKeys } from "@gateway/shared-types";
+import {
+  createRedisExpiredHoldClient,
+  ExpiredHoldReconciler,
+} from "../../apps/workers/src/hold-reconciler";
 import { startGatewayProcess, type GatewayProcessHandle } from "../mocks/gateway-process";
 import { TEST_INTERNAL_SECRET } from "../mocks/in-memory-repos";
 import { MockOpenAiServer } from "../mocks/mock-openai";
@@ -9,6 +13,7 @@ import { MockRedisServer } from "../mocks/mock-redis";
 
 const HOLD_LUA = loadLuaScript("budget_hold");
 const SETTLE_LUA = loadLuaScript("budget_settle");
+const RELEASE_EXPIRED_LUA = loadLuaScript("budget_release_expired");
 
 function sha256Hex(raw: string): string {
   return createHash("sha256").update(raw).digest("hex");
@@ -108,13 +113,14 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
       holdIds.map(async (holdId) => {
         const res = (await redisClient.evalsha(
           holdSha,
-          6,
+          7,
           RedisKeys.vkey(keyHash),
           RedisKeys.teamBalance(teamId),
           RedisKeys.keySpend(vkeyId),
           RedisKeys.hold(holdId),
           RedisKeys.rateLimitRpm(vkeyId, bucket),
           RedisKeys.rateLimitTpm(vkeyId, bucket),
+          RedisKeys.holdsExpiring(),
           "gpt-4o-mini",
           holdAmount.toString(),
           "100",
@@ -123,6 +129,7 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
           teamId,
           vkeyId,
           "120",
+          holdId,
         )) as [number, string, string];
         return { holdId, ok: res[0] === 1, code: res[1], detail: res[2] };
       }),
@@ -149,13 +156,15 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
     for (const r of allowed) {
       const settled = (await redisClient.evalsha(
         settleSha,
-        3,
+        4,
         RedisKeys.hold(r.holdId),
         RedisKeys.teamBalance(teamId),
         RedisKeys.keySpend(vkeyId),
+        RedisKeys.holdsExpiring(),
         actualEach.toString(),
         teamId,
         vkeyId,
+        r.holdId,
       )) as [number, string, string, string, string];
       expect(settled[0]).toBe(1);
       expect(settled[1]).toBe("OK");
@@ -166,13 +175,15 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
     // Double-settlement must fail cleanly with HOLD_NOT_FOUND
     const dupSettle = (await redisClient.evalsha(
       settleSha,
-      3,
+      4,
       RedisKeys.hold(allowed[0]!.holdId),
       RedisKeys.teamBalance(teamId),
       RedisKeys.keySpend(vkeyId),
+      RedisKeys.holdsExpiring(),
       actualEach.toString(),
       teamId,
       vkeyId,
+      allowed[0]!.holdId,
     )) as [number, string, string];
     expect(dupSettle[0]).toBe(0);
     expect(dupSettle[1]).toBe("HOLD_NOT_FOUND");
@@ -189,13 +200,14 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
     // Overshoot scenario: reserve 200_000n, settle actual 500_000n -> negative available_micro preserved, reserved=0
     const overHold = (await redisClient.evalsha(
       holdSha,
-      6,
+      7,
       RedisKeys.vkey(keyHash),
       RedisKeys.teamBalance(teamId),
       RedisKeys.keySpend(vkeyId),
       RedisKeys.hold("hold-overshoot"),
       RedisKeys.rateLimitRpm(vkeyId, bucket),
       RedisKeys.rateLimitTpm(vkeyId, bucket),
+      RedisKeys.holdsExpiring(),
       "gpt-4o-mini",
       "200000",
       "100",
@@ -204,18 +216,21 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
       teamId,
       vkeyId,
       "120",
+      "hold-overshoot",
     )) as [number, string, string];
     expect(overHold[0]).toBe(1);
 
     const overSettle = (await redisClient.evalsha(
       settleSha,
-      3,
+      4,
       RedisKeys.hold("hold-overshoot"),
       RedisKeys.teamBalance(teamId),
       RedisKeys.keySpend(vkeyId),
+      RedisKeys.holdsExpiring(),
       "500000",
       teamId,
       vkeyId,
+      "hold-overshoot",
     )) as [number, string, string, string, string];
     expect(overSettle[0]).toBe(1);
     expect(BigInt(overSettle[2])).toBe(expectedRemaining - 500_000n); // -117_280n
@@ -228,13 +243,14 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
     // Subsequent hold must be rejected while balance is negative
     const blocked = (await redisClient.evalsha(
       holdSha,
-      6,
+      7,
       RedisKeys.vkey(keyHash),
       RedisKeys.teamBalance(teamId),
       RedisKeys.keySpend(vkeyId),
       RedisKeys.hold("hold-after-over"),
       RedisKeys.rateLimitRpm(vkeyId, bucket),
       RedisKeys.rateLimitTpm(vkeyId, bucket),
+      RedisKeys.holdsExpiring(),
       "gpt-4o-mini",
       "1",
       "1",
@@ -243,9 +259,443 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
       teamId,
       vkeyId,
       "120",
+      "hold-after-over",
     )) as [number, string, string];
     expect(blocked[0]).toBe(0);
     expect(blocked[1]).toBe("INSUFFICIENT_BALANCE");
+  });
+
+  test("budget_hold indexes expiring ZSET with 2x TTL and budget_settle removes ZSET member", async () => {
+    const nowMs = Date.now();
+    const bucket = Math.floor(nowMs / 60_000);
+    const holdId = "hold-ttl-zset-01";
+    const holdTtlSec = 300;
+    const expectedExpiresAt = nowMs + holdTtlSec * 1000;
+
+    mockRedis.setString(
+      RedisKeys.vkey(keyHash),
+      JSON.stringify({
+        id: vkeyId,
+        team_id: teamId,
+        status: "active",
+        spend_cap_micro: null,
+        allowed_models: ["gpt-4o-mini"],
+        rpm_limit: 100,
+        tpm_limit: 100_000,
+        pool_override_id: poolId,
+        guardrail_config: { enabled: false },
+        turn_guard_override: null,
+        expires_at_ms: null,
+      }),
+    );
+    mockRedis.setHash(RedisKeys.teamBalance(teamId), {
+      available_micro: "500000",
+      reserved_micro: "0",
+      version: "1",
+    });
+
+    const holdSha = (await redisClient.script("LOAD", HOLD_LUA)) as string;
+    const settleSha = (await redisClient.script("LOAD", SETTLE_LUA)) as string;
+
+    const holdRes = (await redisClient.evalsha(
+      holdSha,
+      7,
+      RedisKeys.vkey(keyHash),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      RedisKeys.hold(holdId),
+      RedisKeys.rateLimitRpm(vkeyId, bucket),
+      RedisKeys.rateLimitTpm(vkeyId, bucket),
+      RedisKeys.holdsExpiring(),
+      "gpt-4o-mini",
+      "100000",
+      "50",
+      String(nowMs),
+      String(holdTtlSec),
+      teamId,
+      vkeyId,
+      "120",
+      holdId,
+    )) as [number, string, string];
+    expect(holdRes).toEqual([1, "OK", "400000"]);
+
+    expect(await redisClient.zscore(RedisKeys.holdsExpiring(), holdId)).toBe(
+      String(expectedExpiresAt),
+    );
+    expect(await redisClient.zcard(RedisKeys.holdsExpiring())).toBe(1);
+    const holdTtl = await redisClient.ttl(RedisKeys.hold(holdId));
+    expect(holdTtl).toBeGreaterThanOrEqual(holdTtlSec * 2 - 2);
+    expect(holdTtl).toBeLessThanOrEqual(holdTtlSec * 2);
+
+    const holdHash = mockRedis.getHashSnapshot(RedisKeys.hold(holdId));
+    expect(holdHash.expires_at_ms).toBe(String(expectedExpiresAt));
+
+    const settleRes = (await redisClient.evalsha(
+      settleSha,
+      4,
+      RedisKeys.hold(holdId),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      RedisKeys.holdsExpiring(),
+      "40000",
+      teamId,
+      vkeyId,
+      holdId,
+    )) as [number, string, string, string, string];
+    expect(settleRes).toEqual([1, "OK", "460000", "60000", "0"]);
+
+    expect(await redisClient.zscore(RedisKeys.holdsExpiring(), holdId)).toBeNull();
+    expect(await redisClient.zcard(RedisKeys.holdsExpiring())).toBe(0);
+    expect(mockRedis.getZSetSnapshot(RedisKeys.holdsExpiring())).toEqual({});
+  });
+
+  test("budget_release_expired.lua and ExpiredHoldReconciler refund expired holds once and skip non-expired holds", async () => {
+    const t0 = Date.now();
+    const bucket = Math.floor(t0 / 60_000);
+    const initialBal = 1_000_000n;
+    const directHoldId = "hold-exp-direct";
+    const reconExpiredId = "hold-exp-reconciler";
+    const reconActiveId = "hold-active-reconciler";
+
+    mockRedis.setString(
+      RedisKeys.vkey(keyHash),
+      JSON.stringify({
+        id: vkeyId,
+        team_id: teamId,
+        status: "active",
+        spend_cap_micro: null,
+        allowed_models: ["gpt-4o-mini"],
+        rpm_limit: 100,
+        tpm_limit: 100_000,
+        pool_override_id: poolId,
+        guardrail_config: { enabled: false },
+        turn_guard_override: null,
+        expires_at_ms: null,
+      }),
+    );
+    mockRedis.setHash(RedisKeys.teamBalance(teamId), {
+      available_micro: initialBal.toString(),
+      reserved_micro: "0",
+      version: "1",
+    });
+
+    const holdSha = (await redisClient.script("LOAD", HOLD_LUA)) as string;
+    const releaseSha = (await redisClient.script("LOAD", RELEASE_EXPIRED_LUA)) as string;
+
+    const placeHold = async (holdId: string, amountMicro: string, ttlSec: number) => {
+      const res = (await redisClient.evalsha(
+        holdSha,
+        7,
+        RedisKeys.vkey(keyHash),
+        RedisKeys.teamBalance(teamId),
+        RedisKeys.keySpend(vkeyId),
+        RedisKeys.hold(holdId),
+        RedisKeys.rateLimitRpm(vkeyId, bucket),
+        RedisKeys.rateLimitTpm(vkeyId, bucket),
+        RedisKeys.holdsExpiring(),
+        "gpt-4o-mini",
+        amountMicro,
+        "10",
+        String(t0),
+        String(ttlSec),
+        teamId,
+        vkeyId,
+        "120",
+        holdId,
+      )) as [number, string, string];
+      expect(res[0]).toBe(1);
+    };
+
+    // 1. Direct budget_release_expired.lua check (non-expired -> expired -> double-release)
+    await placeHold(directHoldId, "250000", 60);
+
+    const notExpRes = (await redisClient.evalsha(
+      releaseSha,
+      4,
+      RedisKeys.holdsExpiring(),
+      RedisKeys.hold(directHoldId),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      directHoldId,
+      String(t0 + 59_999),
+      teamId,
+      vkeyId,
+    )) as [number, string, string];
+    expect(notExpRes[0]).toBe(0);
+    expect(notExpRes[1]).toBe("NOT_EXPIRED");
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).available_micro!)).toBe(
+      750_000n,
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).reserved_micro!)).toBe(
+      250_000n,
+    );
+
+    const releasedRes = (await redisClient.evalsha(
+      releaseSha,
+      4,
+      RedisKeys.holdsExpiring(),
+      RedisKeys.hold(directHoldId),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      directHoldId,
+      String(t0 + 60_000),
+      teamId,
+      vkeyId,
+    )) as [number, string, string, string];
+    expect(releasedRes).toEqual([1, "RELEASED", "250000", "1000000"]);
+    expect(await redisClient.zscore(RedisKeys.holdsExpiring(), directHoldId)).toBeNull();
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).available_micro!)).toBe(
+      initialBal,
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).reserved_micro!)).toBe(
+      0n,
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.keySpend(vkeyId)).reserved_micro!)).toBe(0n);
+
+    const dupRelease = (await redisClient.evalsha(
+      releaseSha,
+      4,
+      RedisKeys.holdsExpiring(),
+      RedisKeys.hold(directHoldId),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      directHoldId,
+      String(t0 + 60_000),
+      teamId,
+      vkeyId,
+    )) as [number, string, string];
+    expect(dupRelease[0]).toBe(0);
+    expect(dupRelease[1]).toBe("HOLD_NOT_FOUND");
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).available_micro!)).toBe(
+      initialBal,
+    );
+
+    // 2. End-to-end ExpiredHoldReconciler using real createRedisExpiredHoldClient over MockRedisServer
+    await placeHold(reconExpiredId, "180000", 10);
+    await placeHold(reconActiveId, "120000", 300);
+
+    const reconciler = new ExpiredHoldReconciler({
+      redis: createRedisExpiredHoldClient(redisClient),
+    });
+
+    const summary1 = await reconciler.reconcileOnce(t0 + 15_000);
+    expect(summary1).toEqual({
+      scanned: 1,
+      released: 1,
+      staleCleaned: 0,
+      notExpired: 0,
+      errors: 0,
+      totalRefundedMicro: 180_000n,
+    });
+    expect(await redisClient.zscore(RedisKeys.holdsExpiring(), reconExpiredId)).toBeNull();
+    expect(await redisClient.zscore(RedisKeys.holdsExpiring(), reconActiveId)).toBe(
+      String(t0 + 300_000),
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).available_micro!)).toBe(
+      880_000n,
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).reserved_micro!)).toBe(
+      120_000n,
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.keySpend(vkeyId)).reserved_micro!)).toBe(
+      120_000n,
+    );
+
+    // Repeating reconcile at the same timestamp is a no-op
+    const summary2 = await reconciler.reconcileOnce(t0 + 15_000);
+    expect(summary2.scanned).toBe(0);
+    expect(summary2.released).toBe(0);
+    expect(summary2.totalRefundedMicro).toBe(0n);
+
+    // Reconcile once the active hold expires -> everything drops back to zero reserved & full available
+    const summary3 = await reconciler.reconcileOnce(t0 + 300_000);
+    expect(summary3).toEqual({
+      scanned: 1,
+      released: 1,
+      staleCleaned: 0,
+      notExpired: 0,
+      errors: 0,
+      totalRefundedMicro: 120_000n,
+    });
+    expect(await redisClient.zcard(RedisKeys.holdsExpiring())).toBe(0);
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).available_micro!)).toBe(
+      initialBal,
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId)).reserved_micro!)).toBe(
+      0n,
+    );
+    expect(BigInt(mockRedis.getHashSnapshot(RedisKeys.keySpend(vkeyId)).reserved_micro!)).toBe(0n);
+  });
+
+  test("budget_hold, budget_settle, and budget_release_expired enforce safe 53-bit integer bounds", async () => {
+    const MAX_SAFE = "9007199254740991";
+    const invalidInts = ["inf", "+inf", "nan", "9007199254740992"];
+    const nowMs = 1_000;
+    const bucket = Math.floor(nowMs / 60_000);
+
+    mockRedis.setString(
+      RedisKeys.vkey(keyHash),
+      JSON.stringify({
+        id: vkeyId,
+        team_id: teamId,
+        status: "active",
+        spend_cap_micro: null,
+        allowed_models: ["gpt-4o-mini"],
+        rpm_limit: 100,
+        tpm_limit: 100_000,
+        pool_override_id: poolId,
+        guardrail_config: { enabled: false },
+        turn_guard_override: null,
+        expires_at_ms: null,
+      }),
+    );
+    mockRedis.setHash(RedisKeys.teamBalance(teamId), {
+      available_micro: MAX_SAFE,
+      reserved_micro: "0",
+      version: "1",
+    });
+
+    const holdSha = (await redisClient.script("LOAD", HOLD_LUA)) as string;
+    const settleSha = (await redisClient.script("LOAD", SETTLE_LUA)) as string;
+    const releaseSha = (await redisClient.script("LOAD", RELEASE_EXPIRED_LUA)) as string;
+
+    for (const bad of invalidInts) {
+      const hRes = (await redisClient.evalsha(
+        holdSha,
+        7,
+        RedisKeys.vkey(keyHash),
+        RedisKeys.teamBalance(teamId),
+        RedisKeys.keySpend(vkeyId),
+        RedisKeys.hold(`hold-bad-${bad}`),
+        RedisKeys.rateLimitRpm(vkeyId, bucket),
+        RedisKeys.rateLimitTpm(vkeyId, bucket),
+        RedisKeys.holdsExpiring(),
+        "gpt-4o-mini",
+        bad,
+        "10",
+        String(nowMs),
+        "1",
+        teamId,
+        vkeyId,
+        "120",
+        `hold-bad-${bad}`,
+      )) as [number, string, string];
+      expect(hRes[0]).toBe(0);
+      expect(hRes[1]).toBe("INVALID_ARGUMENT");
+
+      const sRes = (await redisClient.evalsha(
+        settleSha,
+        4,
+        RedisKeys.hold("hold-safe-missing"),
+        RedisKeys.teamBalance(teamId),
+        RedisKeys.keySpend(vkeyId),
+        RedisKeys.holdsExpiring(),
+        bad,
+        teamId,
+        vkeyId,
+        "hold-safe-missing",
+      )) as [number, string, string];
+      expect(sRes[0]).toBe(0);
+      expect(sRes[1]).toBe("INVALID_ARGUMENT");
+
+      const rRes = (await redisClient.evalsha(
+        releaseSha,
+        4,
+        RedisKeys.holdsExpiring(),
+        RedisKeys.hold("hold-safe-missing"),
+        RedisKeys.teamBalance(teamId),
+        RedisKeys.keySpend(vkeyId),
+        "hold-safe-missing",
+        bad,
+        teamId,
+        vkeyId,
+      )) as [number, string, string];
+      expect(rRes[0]).toBe(0);
+      expect(rRes[1]).toBe("INVALID_ARGUMENT");
+    }
+
+    // Valid MAX_SAFE_INT (2^53 - 1) hold + settle
+    const maxHoldId = "hold-max-safe-settle";
+    const okHold = (await redisClient.evalsha(
+      holdSha,
+      7,
+      RedisKeys.vkey(keyHash),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      RedisKeys.hold(maxHoldId),
+      RedisKeys.rateLimitRpm(vkeyId, bucket),
+      RedisKeys.rateLimitTpm(vkeyId, bucket),
+      RedisKeys.holdsExpiring(),
+      "gpt-4o-mini",
+      MAX_SAFE,
+      "1",
+      String(nowMs),
+      "1",
+      teamId,
+      vkeyId,
+      "120",
+      maxHoldId,
+    )) as [number, string, string];
+    expect(okHold).toEqual([1, "OK", "0"]);
+
+    const okSettle = (await redisClient.evalsha(
+      settleSha,
+      4,
+      RedisKeys.hold(maxHoldId),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      RedisKeys.holdsExpiring(),
+      MAX_SAFE,
+      teamId,
+      vkeyId,
+      maxHoldId,
+    )) as [number, string, string, string, string];
+    expect(okSettle).toEqual([1, "OK", "0", "0", "0"]);
+    expect(mockRedis.getHashSnapshot(RedisKeys.keySpend(vkeyId)).spent_micro).toBe(MAX_SAFE);
+
+    // Valid MAX_SAFE_INT hold + release_expired with now_ms = MAX_SAFE_INT
+    mockRedis.setHash(RedisKeys.teamBalance(teamId), {
+      available_micro: MAX_SAFE,
+      reserved_micro: "0",
+      version: "1",
+    });
+    const maxRelId = "hold-max-safe-release";
+    const okHold2 = (await redisClient.evalsha(
+      holdSha,
+      7,
+      RedisKeys.vkey(keyHash),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      RedisKeys.hold(maxRelId),
+      RedisKeys.rateLimitRpm(vkeyId, bucket),
+      RedisKeys.rateLimitTpm(vkeyId, bucket),
+      RedisKeys.holdsExpiring(),
+      "gpt-4o-mini",
+      MAX_SAFE,
+      "1",
+      String(nowMs),
+      "1",
+      teamId,
+      vkeyId,
+      "120",
+      maxRelId,
+    )) as [number, string, string];
+    expect(okHold2).toEqual([1, "OK", "0"]);
+
+    const okRelease = (await redisClient.evalsha(
+      releaseSha,
+      4,
+      RedisKeys.holdsExpiring(),
+      RedisKeys.hold(maxRelId),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      maxRelId,
+      MAX_SAFE,
+      teamId,
+      vkeyId,
+    )) as [number, string, string, string];
+    expect(okRelease).toEqual([1, "RELEASED", MAX_SAFE, MAX_SAFE]);
+    expect(await redisClient.zscore(RedisKeys.holdsExpiring(), maxRelId)).toBeNull();
   });
 
   test("20 parallel HTTP requests through live gateway-rust binary enforce exact 5-request budget with zero overdraft", async () => {

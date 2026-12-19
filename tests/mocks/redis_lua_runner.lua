@@ -1,6 +1,6 @@
 -- Executes a real Redis Lua script file (e.g. budget_hold.lua / budget_settle.lua)
 -- against a JSON-encoded Redis state snapshot passed via stdin, and prints a JSON
--- envelope `{ ok, result, error, kv, hashes, ttls }` to stdout.
+-- envelope `{ ok, result, error, kv, hashes, zsets, ttls }` to stdout.
 --
 -- Pure Lua (zero external C modules) so it runs cleanly under stock `luajit`.
 
@@ -242,14 +242,54 @@ local req = cjson.decode(raw_input)
 
 local kv = req.kv or {}
 local hashes = req.hashes or {}
+local zsets = req.zsets or {}
 local ttls = req.ttls or {}
 
 local function exists_key(key)
-  return kv[key] ~= nil or hashes[key] ~= nil
+  return kv[key] ~= nil or hashes[key] ~= nil or zsets[key] ~= nil
 end
 
 local function fmt_int(n)
   return string.format("%.0f", n)
+end
+
+local function fmt_score(n)
+  if math.floor(n) == n and math.abs(n) < 9007199254740992 then
+    return fmt_int(n)
+  end
+  return tostring(n)
+end
+
+local function parse_zset_bound(raw)
+  local s = tostring(raw)
+  local lower = string.lower(s)
+  if lower == "-inf" then
+    return -math.huge, false
+  elseif lower == "+inf" or lower == "inf" then
+    return math.huge, false
+  end
+  local exclusive = false
+  if s:sub(1, 1) == "(" then
+    exclusive = true
+    s = s:sub(2)
+  end
+  local n = tonumber(s)
+  if n == nil or n ~= n then
+    error("ERR min or max is not a float")
+  end
+  return n, exclusive
+end
+
+local function encode_zsets_json(tbl)
+  local outer = {}
+  for key, members in pairs(tbl) do
+    local inner = {}
+    for member, score in pairs(members) do
+      inner[#inner + 1] = json_escape_str(tostring(member)) .. ":" .. json_encode(score)
+    end
+    outer[#outer + 1] = json_escape_str(tostring(key)) .. ":{" .. table.concat(inner, ",") .. "}"
+  end
+  return "{" .. table.concat(outer, ",") .. "}"
 end
 
 local function redis_call(cmd_raw, ...)
@@ -271,15 +311,19 @@ local function redis_call(cmd_raw, ...)
     end
     return val
   elseif cmd == "SET" then
-    kv[args[1]] = tostring(args[2])
+    local k = args[1]
+    hashes[k] = nil
+    zsets[k] = nil
+    kv[k] = tostring(args[2])
     return { ok = "OK" }
   elseif cmd == "DEL" then
     local removed = 0
     for i = 1, #args do
       local k = args[i]
-      if kv[k] ~= nil or hashes[k] ~= nil then
+      if kv[k] ~= nil or hashes[k] ~= nil or zsets[k] ~= nil then
         kv[k] = nil
         hashes[k] = nil
+        zsets[k] = nil
         ttls[k] = nil
         removed = removed + 1
       end
@@ -339,6 +383,8 @@ local function redis_call(cmd_raw, ...)
     return out
   elseif cmd == "HSET" then
     local k = args[1]
+    kv[k] = nil
+    zsets[k] = nil
     if hashes[k] == nil then
       hashes[k] = {}
     end
@@ -357,6 +403,8 @@ local function redis_call(cmd_raw, ...)
     local k = args[1]
     local field = args[2]
     local delta = tonumber(args[3])
+    kv[k] = nil
+    zsets[k] = nil
     if hashes[k] == nil then
       hashes[k] = {}
     end
@@ -365,6 +413,110 @@ local function redis_call(cmd_raw, ...)
     local next_v = cur + delta
     h[field] = fmt_int(next_v)
     return next_v
+  elseif cmd == "ZADD" then
+    local k = args[1]
+    kv[k] = nil
+    hashes[k] = nil
+    if zsets[k] == nil then
+      zsets[k] = {}
+    end
+    local z = zsets[k]
+    local added = 0
+    for i = 2, #args, 2 do
+      local score = tonumber(args[i])
+      if score == nil or score ~= score then
+        error("ERR value is not a valid float")
+      end
+      local member = tostring(args[i + 1])
+      if z[member] == nil then
+        added = added + 1
+      end
+      z[member] = score
+    end
+    return added
+  elseif cmd == "ZREM" then
+    local k = args[1]
+    local z = zsets[k]
+    if z == nil then
+      return 0
+    end
+    local removed = 0
+    for i = 2, #args do
+      local member = tostring(args[i])
+      if z[member] ~= nil then
+        z[member] = nil
+        removed = removed + 1
+      end
+    end
+    if next(z) == nil then
+      zsets[k] = nil
+      ttls[k] = nil
+    end
+    return removed
+  elseif cmd == "ZSCORE" then
+    local z = zsets[args[1]]
+    if z == nil then
+      return false
+    end
+    local score = z[tostring(args[2])]
+    if score == nil then
+      return false
+    end
+    return fmt_score(score)
+  elseif cmd == "ZCARD" then
+    local z = zsets[args[1]]
+    if z == nil then
+      return 0
+    end
+    local count = 0
+    for _ in pairs(z) do
+      count = count + 1
+    end
+    return count
+  elseif cmd == "ZRANGEBYSCORE" then
+    local z = zsets[args[1]]
+    local min_v, min_excl = parse_zset_bound(args[2])
+    local max_v, max_excl = parse_zset_bound(args[3])
+    local offset = 0
+    local limit_count = -1
+    local idx = 4
+    while idx <= #args do
+      local tok = string.upper(tostring(args[idx]))
+      if tok == "LIMIT" then
+        offset = tonumber(args[idx + 1]) or 0
+        limit_count = tonumber(args[idx + 2]) or 0
+        idx = idx + 3
+      else
+        error("ERR unsupported ZRANGEBYSCORE option: " .. tok)
+      end
+    end
+    if z == nil or limit_count == 0 or offset < 0 then
+      return {}
+    end
+    local entries = {}
+    for member, score in pairs(z) do
+      local ge_min = min_excl and (score > min_v) or (score >= min_v)
+      local le_max = max_excl and (score < max_v) or (score <= max_v)
+      if ge_min and le_max then
+        entries[#entries + 1] = { member = member, score = score }
+      end
+    end
+    table.sort(entries, function(a, b)
+      if a.score ~= b.score then
+        return a.score < b.score
+      end
+      return a.member < b.member
+    end)
+    local out = {}
+    local start_i = offset + 1
+    local end_i = #entries
+    if limit_count > 0 and (start_i + limit_count - 1) < end_i then
+      end_i = start_i + limit_count - 1
+    end
+    for i = start_i, end_i do
+      out[#out + 1] = entries[i].member
+    end
+    return out
   else
     error("unsupported redis.call command in lua runner: " .. cmd)
   end
@@ -396,10 +548,12 @@ if not ok then
   os.exit(0)
 end
 
-io.write(json_encode({
-  ok = true,
-  result = result,
-  kv = kv,
-  hashes = hashes,
-  ttls = ttls,
-}))
+io.write(
+  '{"ok":true'
+    .. ',"result":' .. json_encode(result)
+    .. ',"kv":' .. json_encode(kv)
+    .. ',"hashes":' .. json_encode(hashes)
+    .. ',"zsets":' .. encode_zsets_json(zsets)
+    .. ',"ttls":' .. json_encode(ttls)
+    .. '}'
+)

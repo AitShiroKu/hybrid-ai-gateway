@@ -9,60 +9,106 @@
 --   4: gw:hold:{hold_id}
 --   5: gw:rl:rpm:{virtual_key_id}:{minute_bucket}
 --   6: gw:rl:tpm:{virtual_key_id}:{minute_bucket}
+--   7: gw:holds:expiring
 --
 -- ARGV:
 --   1: model_requested
---   2: hold_amount_micro (non-negative integer string)
---   3: estimated_tokens (non-negative integer string)
---   4: now_ms (epoch ms integer string)
---   5: hold_ttl_seconds (positive integer string, default 300)
+--   2: hold_amount_micro (non-negative safe 53-bit integer string)
+--   3: estimated_tokens (non-negative safe 53-bit integer string)
+--   4: now_ms (epoch ms non-negative safe 53-bit integer string)
+--   5: hold_ttl_seconds (positive safe 53-bit integer string, default 300)
 --   6: team_id (validated against vkey.team_id)
 --   7: virtual_key_id (validated against vkey.id)
---   8: rl_ttl_seconds (positive integer string, default 120)
+--   8: rl_ttl_seconds (positive safe 53-bit integer string, default 120)
+--   9: hold_id (optional fallback: strips "gw:hold:" prefix from KEYS[4])
+--
+-- Hold leak protection:
+--   - Stores expires_at_ms = now_ms + (hold_ttl_seconds * 1000) in KEYS[4].
+--   - Sets Redis safety TTL on KEYS[4] to hold_ttl_seconds * 2.
+--   - Indexes hold_id in sorted set KEYS[7] scored by expires_at_ms so the
+--     reconciler can atomically refund abandoned holds via budget_release_expired.lua.
 --
 -- Returns:
 --   Success: { 1, "OK", remaining_available_micro_str }
 --   Failure: { 0, ERROR_CODE, detail_str }
 
+local MAX_SAFE_INT = 9007199254740991
+
 local function fmt_int(n)
   return string.format("%.0f", n)
 end
 
-local function is_nonneg_int(n)
-  return n ~= nil and n >= 0 and math.floor(n) == n
+local function parse_nonneg_safe_int(raw)
+  if type(raw) ~= "string" or raw:match("^%d+$") == nil then
+    return nil
+  end
+  local n = tonumber(raw)
+  if n == nil or n ~= n or n == math.huge or n == -math.huge then
+    return nil
+  end
+  if n < 0 or n > MAX_SAFE_INT or math.floor(n) ~= n then
+    return nil
+  end
+  return n
 end
 
-local function is_pos_int(n)
-  return n ~= nil and n > 0 and math.floor(n) == n
+local function parse_pos_safe_int(raw)
+  local n = parse_nonneg_safe_int(raw)
+  if n == nil or n <= 0 then
+    return nil
+  end
+  return n
 end
 
 local model_requested = ARGV[1] or ""
-local hold_amount = tonumber(ARGV[2])
-local est_tokens = tonumber(ARGV[3])
-local now_ms = tonumber(ARGV[4])
-local hold_ttl = tonumber(ARGV[5])
+local hold_amount = parse_nonneg_safe_int(ARGV[2])
+local est_tokens = parse_nonneg_safe_int(ARGV[3])
+local now_ms = parse_nonneg_safe_int(ARGV[4])
+local hold_ttl = parse_pos_safe_int(ARGV[5])
 local team_id = ARGV[6] or ""
 local virtual_key_id = ARGV[7] or ""
-local rl_ttl = tonumber(ARGV[8])
+local rl_ttl = parse_pos_safe_int(ARGV[8])
+local hold_key = KEYS[4] or ""
+local expiring_key = KEYS[7] or ""
+local hold_id = ARGV[9] or ""
+
+if hold_id == "" and hold_key:sub(1, 8) == "gw:hold:" then
+  hold_id = hold_key:sub(9)
+end
 
 if model_requested == "" or team_id == "" or virtual_key_id == "" then
   return { 0, "INVALID_ARGUMENT", "missing required string argument" }
 end
-if not is_nonneg_int(hold_amount) then
-  return { 0, "INVALID_ARGUMENT", "hold_amount_micro must be non-negative integer" }
+if expiring_key == "" or hold_id == "" then
+  return { 0, "INVALID_ARGUMENT", "expiring key and hold_id required" }
 end
-if not is_nonneg_int(est_tokens) then
-  return { 0, "INVALID_ARGUMENT", "estimated_tokens must be non-negative integer" }
+if not hold_amount then
+  return { 0, "INVALID_ARGUMENT", "hold_amount_micro must be non-negative safe integer" }
 end
-if not is_nonneg_int(now_ms) then
-  return { 0, "INVALID_ARGUMENT", "now_ms must be non-negative integer" }
+if not est_tokens then
+  return { 0, "INVALID_ARGUMENT", "estimated_tokens must be non-negative safe integer" }
 end
-if not is_pos_int(hold_ttl) then
-  return { 0, "INVALID_ARGUMENT", "hold_ttl_seconds must be positive integer" }
+if not now_ms then
+  return { 0, "INVALID_ARGUMENT", "now_ms must be non-negative safe integer" }
 end
-if not is_pos_int(rl_ttl) then
-  return { 0, "INVALID_ARGUMENT", "rl_ttl_seconds must be positive integer" }
+if not hold_ttl then
+  return { 0, "INVALID_ARGUMENT", "hold_ttl_seconds must be positive safe integer" }
 end
+if not rl_ttl then
+  return { 0, "INVALID_ARGUMENT", "rl_ttl_seconds must be positive safe integer" }
+end
+if hold_ttl > math.floor(MAX_SAFE_INT / 2) or (hold_ttl * 2) > MAX_SAFE_INT then
+  return { 0, "INVALID_ARGUMENT", "hold_ttl_seconds * 2 exceeds safe integer bounds" }
+end
+if hold_ttl > math.floor(MAX_SAFE_INT / 1000) or (hold_ttl * 1000) > MAX_SAFE_INT then
+  return { 0, "INVALID_ARGUMENT", "hold_ttl_seconds * 1000 exceeds safe integer bounds" }
+end
+local hold_ttl_ms = hold_ttl * 1000
+if now_ms > (MAX_SAFE_INT - hold_ttl_ms) then
+  return { 0, "INVALID_ARGUMENT", "expires_at_ms exceeds safe integer bounds" }
+end
+local hold_expires_at_ms = now_ms + hold_ttl_ms
+local hold_safety_ttl = hold_ttl * 2
 
 -- 1. Reject duplicate hold_id before any mutation
 if redis.call("EXISTS", KEYS[4]) == 1 then
@@ -169,8 +215,10 @@ redis.call(
   "team_id", team_id,
   "virtual_key_id", virtual_key_id,
   "amount_micro", hold_str,
-  "created_at_ms", fmt_int(now_ms)
+  "created_at_ms", fmt_int(now_ms),
+  "expires_at_ms", fmt_int(hold_expires_at_ms)
 )
-redis.call("EXPIRE", KEYS[4], fmt_int(hold_ttl))
+redis.call("EXPIRE", KEYS[4], fmt_int(hold_safety_ttl))
+redis.call("ZADD", expiring_key, fmt_int(hold_expires_at_ms), hold_id)
 
 return { 1, "OK", fmt_int(new_available) }

@@ -11,6 +11,12 @@ import {
   createPostgresUsageRepository,
   createRedisUsageStreamClient,
 } from "./usage-consumer";
+import {
+  DEFAULT_HOLD_RECONCILE_BATCH_SIZE,
+  DEFAULT_HOLD_RECONCILE_INTERVAL_MS,
+  ExpiredHoldReconciler,
+  createRedisExpiredHoldClient,
+} from "./hold-reconciler";
 import { createMaskedLogger } from "./plugins/types";
 
 export const workerConfig = {
@@ -23,6 +29,7 @@ export * from "./plugins/types";
 export * from "./plugins/xingchi";
 export * from "./plugin-runner";
 export * from "./usage-consumer";
+export * from "./hold-reconciler";
 
 function requireEnv(name: string): string {
   const val = process.env[name]?.trim();
@@ -70,6 +77,19 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const holdReconciler = new ExpiredHoldReconciler({
+    redis: createRedisExpiredHoldClient(redisPub),
+    intervalMs: intEnv(
+      "HOLD_RECONCILE_INTERVAL_MS",
+      DEFAULT_HOLD_RECONCILE_INTERVAL_MS,
+    ),
+    batchSize: intEnv(
+      "HOLD_RECONCILE_BATCH_SIZE",
+      DEFAULT_HOLD_RECONCILE_BATCH_SIZE,
+    ),
+    logger,
+  });
+
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) {
@@ -79,6 +99,7 @@ async function main(): Promise<void> {
     logger.info(`[workers] Received ${signal}; shutting down gracefully`);
     consumer.stop();
     pluginRunner.stop();
+    holdReconciler.stop();
     await Promise.allSettled([
       redisStream.quit(),
       redisPub.quit(),
@@ -97,9 +118,12 @@ async function main(): Promise<void> {
     stream: workerConfig.stream,
     consumer_group: workerConfig.consumerGroup,
     plugins: pluginRunner.registry.list(),
+    hold_reconcile_interval_ms: holdReconciler.intervalMs,
+    hold_reconcile_batch_size: holdReconciler.batchSize,
   });
 
   pluginRunner.startScheduler();
+  holdReconciler.startScheduler();
   await consumer.start();
 }
 

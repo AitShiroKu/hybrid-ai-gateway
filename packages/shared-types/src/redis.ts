@@ -19,6 +19,7 @@ export const RedisKeys = {
   teamBalance: (teamId: string): string => `gw:bal:${teamId}`,
   keySpend: (virtualKeyId: string): string => `gw:key_spend:${virtualKeyId}`,
   hold: (holdId: string): string => `gw:hold:${holdId}`,
+  holdsExpiring: (): string => "gw:holds:expiring",
   rateLimitRpm: (virtualKeyId: string, minuteBucket: number): string =>
     `gw:rl:rpm:${virtualKeyId}:${minuteBucket}`,
   rateLimitTpm: (virtualKeyId: string, minuteBucket: number): string =>

@@ -24,6 +24,7 @@ import {
 import type { RedisSyncService } from "../../lib/redis-sync";
 import {
   createPromptPayProvider,
+  matchesPromptPayReceiver,
   parseThbDecimalToSatang,
   verifyPromptPayWebhookSignature,
   type PaymentProvider,
@@ -269,6 +270,8 @@ export function createBillingRoutes(deps: BillingRoutesDeps) {
                 id?: string;
                 client_reference_id?: string;
                 metadata?: { order_id?: string };
+                amount_total?: number | string | null;
+                currency?: string | null;
                 payment_status?: string;
               };
             };
@@ -295,13 +298,66 @@ export function createBillingRoutes(deps: BillingRoutesDeps) {
             event.type === "checkout.session.async_payment_succeeded"
           ) {
             const obj = event.data?.object;
+            if (
+              event.type === "checkout.session.completed" &&
+              obj?.payment_status !== "paid"
+            ) {
+              return { received: true, ignored: true };
+            }
+            if (
+              event.type === "checkout.session.async_payment_succeeded" &&
+              obj?.payment_status !== undefined &&
+              obj.payment_status !== "paid"
+            ) {
+              return { received: true, ignored: true };
+            }
+
             const orderId =
               obj?.metadata?.order_id ?? obj?.client_reference_id ?? "";
             if (!orderId) {
               throw badRequest("Stripe session event missing order_id");
             }
+            const order = await deps.repo.findOrderById(orderId);
+            if (!order) {
+              throw notFound("Top-up order not found");
+            }
+
+            if (
+              typeof obj?.currency !== "string" ||
+              obj.currency.toLowerCase() !== "usd"
+            ) {
+              throw unprocessable(
+                "AMOUNT_MISMATCH",
+                `Stripe session currency (${String(obj?.currency ?? "")}) does not match expected USD`,
+              );
+            }
+
+            const rawAmount = obj?.amount_total;
+            let paidCents: bigint;
+            if (
+              typeof rawAmount === "number" &&
+              Number.isSafeInteger(rawAmount) &&
+              rawAmount >= 0
+            ) {
+              paidCents = BigInt(rawAmount);
+            } else if (typeof rawAmount === "string" && /^\d+$/.test(rawAmount)) {
+              paidCents = BigInt(rawAmount);
+            } else {
+              throw unprocessable(
+                "AMOUNT_MISMATCH",
+                "Stripe session amount_total is missing or invalid",
+              );
+            }
+
+            if (paidCents !== order.fiatAmountMinor) {
+              throw unprocessable(
+                "AMOUNT_MISMATCH",
+                `Stripe session amount_total (${paidCents} cents) does not match order (${order.fiatAmountMinor} cents)`,
+              );
+            }
+
             const result = await deps.repo.completeOrderWithDoubleEntry({
-              orderId,
+              orderId: order.id,
               providerEventId: event.id,
               description: `Stripe checkout completed (${event.id})`,
               metadata: { stripe_event_type: event.type },
@@ -528,6 +584,10 @@ export function createBillingRoutes(deps: BillingRoutesDeps) {
               duplicate: true,
             };
           }
+          if (order.expiresAt && order.expiresAt.getTime() <= nowMs()) {
+            await deps.repo.markOrderExpired(order.id);
+            throw unprocessable("ORDER_EXPIRED", "PromptPay order has expired");
+          }
 
           const existingSlip = await deps.repo.findOrderBySlipReference(
             parsed.data.slip_reference,
@@ -556,6 +616,28 @@ export function createBillingRoutes(deps: BillingRoutesDeps) {
             throw unprocessable(
               "SLIP_VERIFICATION_FAILED",
               verifyResult.reason ?? "Bank slip could not be verified",
+            );
+          }
+
+          if (
+            !matchesPromptPayReceiver(
+              verifyResult.receiverId,
+              deps.config.promptPayReceiverId,
+            )
+          ) {
+            throw unprocessable(
+              "RECEIVER_MISMATCH",
+              "Slip receiver does not match configured PromptPay receiver",
+            );
+          }
+
+          if (
+            verifyResult.transferredAt &&
+            verifyResult.transferredAt.getTime() < order.createdAt.getTime()
+          ) {
+            throw unprocessable(
+              "SLIP_PREDATES_ORDER",
+              "Slip transfer timestamp predates order creation",
             );
           }
 

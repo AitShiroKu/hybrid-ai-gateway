@@ -5,6 +5,7 @@ use std::collections::HashMap;
 pub const CHANNEL_CONFIG_INVALIDATE: &str = "gateway:config:invalidate";
 pub const STREAM_USAGE_EVENTS: &str = "gateway:usage:events";
 pub const KEY_POOLS_SNAPSHOT: &str = "gw:pools:snapshot";
+pub const REDIS_KEY_HOLDS_EXPIRING: &str = "gw:holds:expiring";
 
 pub fn redis_key_vkey(sha256_hash: &str) -> String {
     format!("gw:vkey:{sha256_hash}")
@@ -20,6 +21,10 @@ pub fn redis_key_key_spend(virtual_key_id: &str) -> String {
 
 pub fn redis_key_hold(hold_id: &str) -> String {
     format!("gw:hold:{hold_id}")
+}
+
+pub fn redis_key_holds_expiring() -> &'static str {
+    REDIS_KEY_HOLDS_EXPIRING
 }
 
 pub fn redis_key_rl_rpm(virtual_key_id: &str, minute_bucket: i64) -> String {

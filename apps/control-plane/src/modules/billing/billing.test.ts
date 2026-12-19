@@ -9,7 +9,13 @@ import { RedisSyncService, type RedisStore } from "../../lib/redis-sync";
 import {
   buildPromptPayPayload,
   crc16Ccitt,
+  createPromptPayProvider,
+  GbPrimePromptPayProvider,
+  matchesPromptPayReceiver,
+  OmisePromptPayProvider,
+  parseSlipTransferTimestamp,
   parseThbDecimalToSatang,
+  SlipOkVerifierProvider,
   type PaymentProvider,
 } from "./promptpay";
 import { encodeQrMatrix, renderQrSvg } from "./qr";
@@ -432,7 +438,14 @@ describe("Stripe signature verification & idempotent webhooks", () => {
     const rawWebhook = JSON.stringify({
       id: "evt_stripe_once_1",
       type: "checkout.session.completed",
-      data: { object: { metadata: { order_id: created.order.id } } },
+      data: {
+        object: {
+          metadata: { order_id: created.order.id },
+          payment_status: "paid",
+          amount_total: 1000,
+          currency: "usd",
+        },
+      },
     });
     const sig = signStripe(
       rawWebhook,
@@ -697,5 +710,507 @@ describe("PromptPay webhook, slip verification & reconciliation", () => {
     });
     expect(rec.expiredCount).toBe(1);
     expect((await repo.findOrderById(o3.id))?.status).toBe("expired");
+  });
+
+  it("validates receiver matching, pending order expiry, and slip transfer timestamps", async () => {
+    // Unit tests for matchesPromptPayReceiver
+    expect(matchesPromptPayReceiver("xxx-xxx-5678", "0812345678")).toBe(true);
+    expect(matchesPromptPayReceiver("081-xxx-5678", "0812345678")).toBe(true);
+    expect(matchesPromptPayReceiver("0066812345678", "0812345678")).toBe(true);
+    expect(matchesPromptPayReceiver("66812345678", "0812345678")).toBe(true);
+    expect(matchesPromptPayReceiver("081-234-5678", "0812345678")).toBe(true);
+    expect(matchesPromptPayReceiver("xxx-xxx-9999", "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver("099-xxx-5678", "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver("5678", "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver("xxx-xx78", "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver("", "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver(null, "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver("081-abc-5678", "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver("0812*", "0812345678")).toBe(false);
+    expect(matchesPromptPayReceiver("xxxx-xxxx-90123", "1234567890123")).toBe(true);
+    expect(matchesPromptPayReceiver("140000123456789", "140000123456789")).toBe(true);
+
+    // Unit tests for parseSlipTransferTimestamp
+    expect(
+      parseSlipTransferTimestamp({ transTimestamp: "2026-12-19T08:30:00Z" })?.toISOString(),
+    ).toBe("2026-12-19T08:30:00.000Z");
+    expect(
+      parseSlipTransferTimestamp({ transTimestamp: 1_766_130_000_000 })?.getTime(),
+    ).toBe(1_766_130_000_000);
+    expect(
+      parseSlipTransferTimestamp({ transDate: "20261219", transTime: "15:30:45" })?.toISOString(),
+    ).toBe("2026-12-19T08:30:45.000Z");
+    expect(
+      parseSlipTransferTimestamp({ transDate: "2026-12-19", transTime: "15:30" })?.toISOString(),
+    ).toBe("2026-12-19T08:30:00.000Z");
+    expect(parseSlipTransferTimestamp({ transDate: "20260230", transTime: "10:00" })).toBeNull();
+    expect(parseSlipTransferTimestamp({})).toBeNull();
+
+    const fixedNow = 1_766_130_000_000;
+    const repo = new InMemoryBillingRepo();
+    const redis = createMockRedis();
+    const slips = new Map<
+      string,
+      { receiverId: string | null; transferredAt: Date | null }
+    >([
+      ["SLIP-NO-RECV", { receiverId: null, transferredAt: null }],
+      ["SLIP-WRONG-RECV", { receiverId: "xxx-xxx-9999", transferredAt: null }],
+      ["SLIP-MASKED-OK", { receiverId: "xxx-xxx-5678", transferredAt: new Date(fixedNow + 1000) }],
+      ["SLIP-OLD", { receiverId: "081-xxx-5678", transferredAt: new Date(fixedNow - 1000) }],
+    ]);
+
+    const provider: PaymentProvider = {
+      name: "test-slip-checks",
+      async createPromptPayQr({ orderId, amountSatang, expiresAt }) {
+        const qrPayload = buildPromptPayPayload("0812345678", amountSatang);
+        return {
+          qrPayload,
+          qrSvgDataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
+          providerSessionId: `sess_${orderId}`,
+          expiresAt,
+        };
+      },
+      async verifySlip({ slipReference, expectedAmountSatang }) {
+        const entry = slips.get(slipReference);
+        return {
+          verified: Boolean(entry),
+          slipReference,
+          amountSatang: expectedAmountSatang,
+          receiverId: entry?.receiverId ?? null,
+          transferredAt: entry?.transferredAt ?? null,
+          reason: entry ? null : "not found",
+        };
+      },
+    };
+
+    const app = createBillingRoutes({
+      repo,
+      redisSync: new RedisSyncService(redis.store, TEST_CONFIG.secretEncryptionKey),
+      config: TEST_CONFIG,
+      promptPayProvider: provider,
+      nowMs: () => fixedNow,
+    });
+    const teamId = crypto.randomUUID();
+    const adminToken = await signAuthJwt(
+      { sub: "u1", email: "a@t.io", name: "A", teamId, role: "admin" },
+      TEST_CONFIG.jwtSecret,
+    );
+
+    const activeOrder = await repo.createOrder({
+      teamId,
+      userId: "u1",
+      provider: "promptpay",
+      amountMicro: 997_500n,
+      fiatCurrency: "THB",
+      fiatAmountMinor: 3500n,
+      fxRateMicroPerThb: 28_500n,
+      idempotencyKey: "pp-check-active",
+      expiresAt: new Date(fixedNow + 60_000),
+    });
+    activeOrder.createdAt = new Date(fixedNow);
+
+    // Missing receiverId -> 422 RECEIVER_MISMATCH
+    const noRecv = await app.handle(
+      new Request(`http://localhost/api/billing/topup/promptpay/${activeOrder.id}/verify-slip`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-NO-RECV" }),
+      }),
+    );
+    expect(noRecv.status).toBe(422);
+    expect(((await noRecv.json()) as { error: { code: string } }).error.code).toBe(
+      "RECEIVER_MISMATCH",
+    );
+
+    // Mismatched receiverId -> 422 RECEIVER_MISMATCH
+    const wrongRecv = await app.handle(
+      new Request(`http://localhost/api/billing/topup/promptpay/${activeOrder.id}/verify-slip`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-WRONG-RECV" }),
+      }),
+    );
+    expect(wrongRecv.status).toBe(422);
+    expect(((await wrongRecv.json()) as { error: { code: string } }).error.code).toBe(
+      "RECEIVER_MISMATCH",
+    );
+
+    // Transfer predating order creation -> 422 SLIP_PREDATES_ORDER
+    const oldSlip = await app.handle(
+      new Request(`http://localhost/api/billing/topup/promptpay/${activeOrder.id}/verify-slip`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-OLD" }),
+      }),
+    );
+    expect(oldSlip.status).toBe(422);
+    expect(((await oldSlip.json()) as { error: { code: string } }).error.code).toBe(
+      "SLIP_PREDATES_ORDER",
+    );
+
+    // Masked receiver format accepted when timestamp >= order.createdAt
+    const maskedOk = await app.handle(
+      new Request(`http://localhost/api/billing/topup/promptpay/${activeOrder.id}/verify-slip`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-MASKED-OK" }),
+      }),
+    );
+    expect(maskedOk.status).toBe(200);
+
+    // Expired pending order rejected and marked expired
+    const staleOrder = await repo.createOrder({
+      teamId,
+      userId: "u1",
+      provider: "promptpay",
+      amountMicro: 997_500n,
+      fiatCurrency: "THB",
+      fiatAmountMinor: 3500n,
+      fxRateMicroPerThb: 28_500n,
+      idempotencyKey: "pp-check-expired",
+      expiresAt: new Date(fixedNow),
+    });
+    expect(staleOrder.status).toBe("pending");
+    const expiredRes = await app.handle(
+      new Request(`http://localhost/api/billing/topup/promptpay/${staleOrder.id}/verify-slip`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-MASKED-OK-2" }),
+      }),
+    );
+    expect(expiredRes.status).toBe(422);
+    expect(((await expiredRes.json()) as { error: { code: string } }).error.code).toBe(
+      "ORDER_EXPIRED",
+    );
+    expect((await repo.findOrderById(staleOrder.id))?.status).toBe("expired");
+  });
+
+  it("enforces Stripe payment_status, currency, and amount_total checks", async () => {
+    const fixedNow = 1_766_130_000_000;
+    const repo = new InMemoryBillingRepo();
+    const redis = createMockRedis();
+    const app = createBillingRoutes({
+      repo,
+      redisSync: new RedisSyncService(redis.store, TEST_CONFIG.secretEncryptionKey),
+      config: TEST_CONFIG,
+      nowMs: () => fixedNow,
+    });
+    const teamId = crypto.randomUUID();
+    const order = await repo.createOrder({
+      teamId,
+      userId: "u1",
+      provider: "stripe",
+      amountMicro: 10_000_000n,
+      fiatCurrency: "USD",
+      fiatAmountMinor: 1000n,
+      fxRateMicroPerThb: null,
+      idempotencyKey: "stripe-check-1",
+    });
+
+    const sendEvent = async (event: Record<string, unknown>) => {
+      const raw = JSON.stringify(event);
+      const sig = signStripe(
+        raw,
+        TEST_CONFIG.stripeWebhookSecret,
+        Math.floor(fixedNow / 1000),
+      );
+      return app.handle(
+        new Request("http://localhost/api/billing/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": sig, "content-type": "application/json" },
+          body: raw,
+        }),
+      );
+    };
+
+    // Unpaid checkout.session.completed ignored with 200 and no credit
+    const unpaid = await sendEvent({
+      id: "evt_unpaid_1",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          metadata: { order_id: order.id },
+          payment_status: "unpaid",
+          amount_total: 1000,
+          currency: "usd",
+        },
+      },
+    });
+    expect(unpaid.status).toBe(200);
+    expect(await unpaid.json()).toEqual({ received: true, ignored: true });
+    expect(await repo.getTeamBalanceMicro(teamId)).toBe(0n);
+
+    // Wrong amount_total -> 422 AMOUNT_MISMATCH
+    const wrongAmt = await sendEvent({
+      id: "evt_wrong_amt_1",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          metadata: { order_id: order.id },
+          payment_status: "paid",
+          amount_total: 500,
+          currency: "usd",
+        },
+      },
+    });
+    expect(wrongAmt.status).toBe(422);
+    expect(((await wrongAmt.json()) as { error: { code: string } }).error.code).toBe(
+      "AMOUNT_MISMATCH",
+    );
+
+    // Float amount_total -> 422 AMOUNT_MISMATCH
+    const floatAmt = await sendEvent({
+      id: "evt_float_amt_1",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          metadata: { order_id: order.id },
+          payment_status: "paid",
+          amount_total: 1000.5,
+          currency: "usd",
+        },
+      },
+    });
+    expect(floatAmt.status).toBe(422);
+    expect(((await floatAmt.json()) as { error: { code: string } }).error.code).toBe(
+      "AMOUNT_MISMATCH",
+    );
+
+    // Non-USD currency -> 422 AMOUNT_MISMATCH
+    const wrongCurr = await sendEvent({
+      id: "evt_wrong_curr_1",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          metadata: { order_id: order.id },
+          payment_status: "paid",
+          amount_total: 1000,
+          currency: "thb",
+        },
+      },
+    });
+    expect(wrongCurr.status).toBe(422);
+    expect(((await wrongCurr.json()) as { error: { code: string } }).error.code).toBe(
+      "AMOUNT_MISMATCH",
+    );
+    expect(await repo.getTeamBalanceMicro(teamId)).toBe(0n);
+
+    // async_payment_succeeded with unpaid status ignored
+    const asyncUnpaid = await sendEvent({
+      id: "evt_async_unpaid_1",
+      type: "checkout.session.async_payment_succeeded",
+      data: {
+        object: {
+          metadata: { order_id: order.id },
+          payment_status: "unpaid",
+          amount_total: 1000,
+          currency: "usd",
+        },
+      },
+    });
+    expect(asyncUnpaid.status).toBe(200);
+    expect(await asyncUnpaid.json()).toEqual({ received: true, ignored: true });
+    expect(await repo.getTeamBalanceMicro(teamId)).toBe(0n);
+  });
+
+  it("requires slip_payload and parses timestamps in SlipOkVerifierProvider", async () => {
+    let calls = 0;
+    const provider = new SlipOkVerifierProvider({
+      apiKey: "key",
+      branchId: "branch-1",
+      apiBase: "https://slipok.example",
+      receiverId: "0812345678",
+      allowMockBilling: false,
+      fetchImpl: (async () => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              transRef: "TRANS-1",
+              amount: "100.00",
+              transTimestamp: "2026-12-19T08:00:00Z",
+              receiver: { proxy: { value: "xxx-xxx-5678" } },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+
+    const missing = await provider.verifySlip({
+      slipReference: "REF-1",
+      slipPayload: "   ",
+      expectedAmountSatang: 10000n,
+    });
+    expect(missing.verified).toBe(false);
+    expect(missing.transferredAt).toBeNull();
+    expect(calls).toBe(0);
+
+    const ok = await provider.verifySlip({
+      slipReference: "REF-2",
+      slipPayload: "00410006000001010300402...",
+      expectedAmountSatang: 10000n,
+    });
+    expect(ok.verified).toBe(true);
+    expect(ok.transferredAt?.toISOString()).toBe("2026-12-19T08:00:00.000Z");
+    expect(calls).toBe(1);
+
+    const ictProvider = new SlipOkVerifierProvider({
+      apiKey: "key",
+      branchId: "branch-1",
+      apiBase: "https://slipok.example",
+      receiverId: "0812345678",
+      allowMockBilling: false,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              transRef: "TRANS-2",
+              amount: "50.00",
+              transDate: "20261219",
+              transTime: "15:30:00",
+              receiver: { proxy: { value: "081-xxx-5678" } },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as unknown as typeof fetch,
+    });
+    const ictOk = await ictProvider.verifySlip({
+      slipReference: "REF-3",
+      slipPayload: "00410006000001010300403...",
+      expectedAmountSatang: 5000n,
+    });
+    expect(ictOk.transferredAt?.toISOString()).toBe("2026-12-19T08:30:00.000Z");
+  });
+
+  it("refuses unsafe mock fallbacks and uses live provider QR payloads", async () => {
+    const strictBase: ControlPlaneConfig = {
+      ...TEST_CONFIG,
+      allowMockBilling: false,
+    };
+
+    expect(() =>
+      createPromptPayProvider({ ...strictBase, promptPayProvider: "mock" }),
+    ).toThrow(/allowMockBilling/);
+
+    expect(() =>
+      createPromptPayProvider({
+        ...strictBase,
+        promptPayProvider: "unknown" as ControlPlaneConfig["promptPayProvider"],
+      }),
+    ).toThrow(/Unknown PromptPay provider/);
+
+    expect(() =>
+      createPromptPayProvider({
+        ...strictBase,
+        promptPayProvider: "omise",
+        omiseSecretKey: "",
+      }),
+    ).toThrow(/OMISE_SECRET_KEY/);
+
+    expect(() =>
+      createPromptPayProvider({
+        ...strictBase,
+        promptPayProvider: "gbprime",
+        gbPrimeToken: "",
+      }),
+    ).toThrow(/GBPRIME_TOKEN/);
+
+    expect(() =>
+      createPromptPayProvider({
+        ...strictBase,
+        promptPayProvider: "slipok",
+        slipOkApiKey: "",
+        slipOkBranchId: "",
+      }),
+    ).toThrow(/SLIPOK_API_KEY/);
+
+    // Omise live mode uses download_uri and does not fabricate local receiverId payload
+    const omise = new OmisePromptPayProvider({
+      secretKey: "skey_test_123",
+      apiBase: "https://omise.example",
+      receiverId: "0812345678",
+      allowMockBilling: false,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            id: "chrg_test_1",
+            source: {
+              scannable_code: {
+                image: { download_uri: "https://cdn.omise.example/qr/1.svg" },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as unknown as typeof fetch,
+    });
+    const omiseQr = await omise.createPromptPayQr({
+      orderId: "ord-1",
+      amountSatang: 10000n,
+      idempotencyKey: "idem-1",
+      expiresAt: new Date(1_766_130_900_000),
+    });
+    expect(omiseQr.qrSvgDataUrl).toBe("https://cdn.omise.example/qr/1.svg");
+    expect(omiseQr.qrPayload).toBe("");
+    expect(omiseQr.providerSessionId).toBe("chrg_test_1");
+
+    // Omise live mode throws when neither download_uri nor value is returned
+    const omiseEmpty = new OmisePromptPayProvider({
+      secretKey: "skey_test_123",
+      apiBase: "https://omise.example",
+      receiverId: "0812345678",
+      allowMockBilling: false,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ id: "chrg_empty", source: {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+    await expect(
+      omiseEmpty.createPromptPayQr({
+        orderId: "ord-2",
+        amountSatang: 10000n,
+        idempotencyKey: "idem-2",
+        expiresAt: new Date(1_766_130_900_000),
+      }),
+    ).rejects.toThrow(/scannable_code/);
+
+    // GB Prime Pay live mode throws when qrcode is missing
+    const gbPrimeEmpty = new GbPrimePromptPayProvider({
+      token: "tok_test_123",
+      apiBase: "https://gbprime.example",
+      receiverId: "0812345678",
+      allowMockBilling: false,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ gbpReferenceNo: "gbp_1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+    await expect(
+      gbPrimeEmpty.createPromptPayQr({
+        orderId: "ord-3",
+        amountSatang: 10000n,
+        idempotencyKey: "idem-3",
+        expiresAt: new Date(1_766_130_900_000),
+      }),
+    ).rejects.toThrow(/qrcode/);
   });
 });

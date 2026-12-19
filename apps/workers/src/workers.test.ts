@@ -48,6 +48,10 @@ import {
   type UsageBillingRepository,
   type UsageStreamRedisClient,
 } from "./usage-consumer";
+import {
+  ExpiredHoldReconciler,
+  type ExpiredHoldRedisClient,
+} from "./hold-reconciler";
 
 function makeUsageEventFields(
   overrides: Partial<Record<string, string>> = {},
@@ -578,5 +582,154 @@ describe("UsageStreamConsumer idempotency, double-entry ledger, and DLQ", () => 
     });
     expect(recovered.status).toBe("processed");
     expect(acked).toEqual(["bad-1", "retry-1"]);
+  });
+});
+
+describe("ExpiredHoldReconciler", () => {
+  test("releases expired holds, cleans stale ZSET members, skips non-expired holds, and isolates per-hold errors", async () => {
+    const releasedCalls: Array<{
+      holdId: string;
+      nowMs: number;
+      teamId: string;
+      virtualKeyId: string;
+    }> = [];
+    const loggedErrors: string[] = [];
+    const loggedWarnings: string[] = [];
+
+    const owners = new Map<
+      string,
+      { teamId: string | null; virtualKeyId: string | null }
+    >([
+      ["hold-expired-1", { teamId: "team-1", virtualKeyId: "vk-1" }],
+      ["hold-stale", { teamId: null, virtualKeyId: null }],
+      ["hold-active", { teamId: "team-2", virtualKeyId: "vk-2" }],
+      ["hold-throw", { teamId: "team-3", virtualKeyId: "vk-3" }],
+      ["hold-mismatch", { teamId: "team-4", virtualKeyId: "vk-4" }],
+      ["hold-expired-2", { teamId: "team-5", virtualKeyId: "vk-5" }],
+    ]);
+
+    const redis: ExpiredHoldRedisClient = {
+      listExpiredHoldIds: async (nowMs, batchSize) => {
+        expect(nowMs).toBe(1_700_000_500_000);
+        expect(batchSize).toBe(10);
+        return [
+          "hold-expired-1",
+          "hold-stale",
+          "hold-active",
+          "hold-throw",
+          "hold-mismatch",
+          "hold-expired-2",
+        ];
+      },
+      getHoldOwner: async (holdId) =>
+        owners.get(holdId) ?? { teamId: null, virtualKeyId: null },
+      releaseExpiredHold: async (params) => {
+        releasedCalls.push(params);
+        switch (params.holdId) {
+          case "hold-expired-1":
+            return {
+              ok: true,
+              code: "RELEASED",
+              releasedMicro: 12_500n,
+              newAvailableMicro: 500_000n,
+            };
+          case "hold-stale":
+            return {
+              ok: false,
+              code: "HOLD_NOT_FOUND",
+              detail: "cleaned stale expiring member",
+            };
+          case "hold-active":
+            return {
+              ok: false,
+              code: "NOT_EXPIRED",
+              detail: "1700000900000",
+            };
+          case "hold-throw":
+            throw new Error("redis timeout");
+          case "hold-mismatch":
+            return {
+              ok: false,
+              code: "HOLD_MISMATCH",
+              detail: "hold owner mismatch",
+            };
+          case "hold-expired-2":
+            return {
+              ok: true,
+              code: "RELEASED",
+              releasedMicro: 7_500n,
+              newAvailableMicro: 100_000n,
+            };
+          default:
+            throw new Error(`unexpected holdId: ${params.holdId}`);
+        }
+      },
+    };
+
+    const reconciler = new ExpiredHoldReconciler({
+      redis,
+      batchSize: 10,
+      now: () => 1_700_000_500_000,
+      logger: createMaskedLogger({
+        info: () => {},
+        warn: (msg) => loggedWarnings.push(msg),
+        error: (msg) => loggedErrors.push(msg),
+      }),
+    });
+
+    const summary = await reconciler.reconcileOnce();
+    expect(summary).toEqual({
+      scanned: 6,
+      released: 2,
+      staleCleaned: 1,
+      notExpired: 1,
+      errors: 2,
+      totalRefundedMicro: 20_000n,
+    });
+    expect(releasedCalls).toHaveLength(6);
+    expect(releasedCalls[1]).toEqual({
+      holdId: "hold-stale",
+      nowMs: 1_700_000_500_000,
+      teamId: "",
+      virtualKeyId: "",
+    });
+    expect(loggedErrors).toHaveLength(1);
+    expect(loggedWarnings).toHaveLength(1);
+  });
+
+  test("scheduler prevents overlapping ticks and stops cleanly", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let ticks = 0;
+
+    const redis: ExpiredHoldRedisClient = {
+      listExpiredHoldIds: async () => {
+        ticks += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 40));
+        inFlight -= 1;
+        return [];
+      },
+      getHoldOwner: async () => ({ teamId: null, virtualKeyId: null }),
+      releaseExpiredHold: async () => ({
+        ok: false,
+        code: "HOLD_NOT_FOUND",
+        detail: "none",
+      }),
+    };
+
+    const reconciler = new ExpiredHoldReconciler({
+      redis,
+      intervalMs: 10,
+      logger: createMaskedLogger({ info: () => {}, warn: () => {}, error: () => {} }),
+    });
+
+    reconciler.startScheduler();
+    await new Promise((r) => setTimeout(r, 75));
+    reconciler.stop();
+
+    expect(ticks).toBeGreaterThanOrEqual(1);
+    expect(maxInFlight).toBe(1);
   });
 });

@@ -2,7 +2,10 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export type LuaScriptName = "budget_hold" | "budget_settle";
+export type LuaScriptName =
+  | "budget_hold"
+  | "budget_settle"
+  | "budget_release_expired";
 
 const LUA_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../lua");
 const scriptCache = new Map<LuaScriptName, string>();
@@ -32,6 +35,15 @@ export type BudgetSettleResult =
       newAvailableMicro: bigint;
       deltaMicro: bigint;
       overshootMicro: bigint;
+    }
+  | { ok: false; code: string; detail: string };
+
+export type BudgetReleaseExpiredResult =
+  | {
+      ok: true;
+      code: "RELEASED";
+      releasedMicro: bigint;
+      newAvailableMicro: bigint;
     }
   | { ok: false; code: string; detail: string };
 
@@ -65,6 +77,25 @@ export function parseBudgetSettleResult(raw: unknown): BudgetSettleResult {
       newAvailableMicro: BigInt(String(raw[2])),
       deltaMicro: BigInt(String(raw[3])),
       overshootMicro: BigInt(String(raw[4])),
+    };
+  }
+  return { ok: false, code, detail: String(raw[2]) };
+}
+
+export function parseBudgetReleaseExpiredResult(
+  raw: unknown,
+): BudgetReleaseExpiredResult {
+  if (!Array.isArray(raw) || raw.length < 3) {
+    return { ok: false, code: "INVALID_RESPONSE", detail: String(raw) };
+  }
+  const status = Number(raw[0]);
+  const code = String(raw[1]);
+  if (status === 1 && raw.length >= 4) {
+    return {
+      ok: true,
+      code: "RELEASED",
+      releasedMicro: BigInt(String(raw[2])),
+      newAvailableMicro: BigInt(String(raw[3])),
     };
   }
   return { ok: false, code, detail: String(raw[2]) };

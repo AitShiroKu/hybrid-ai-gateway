@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { getTableName } from "drizzle-orm";
 import {
+  type Database,
   LedgerInvariantError,
   decryptSecret,
   encryptSecret,
+  isIdempotencyUniqueViolation,
   maskSecret,
+  postDoubleEntryJournal,
   schema,
   signedBalanceDeltaMicro,
   validateJournalLines,
@@ -158,6 +161,141 @@ describe("double-entry ledger invariants", () => {
     expect(signedBalanceDeltaMicro("team_liability", "debit", 100n)).toBe(-100n);
     expect(signedBalanceDeltaMicro("usage_revenue", "credit", 50n)).toBe(50n);
     expect(signedBalanceDeltaMicro("promo_expense", "debit", 50n)).toBe(50n);
+  });
+
+  test("isIdempotencyUniqueViolation matches ledger idempotency 23505 errors only", () => {
+    expect(
+      isIdempotencyUniqueViolation({
+        code: "23505",
+        constraint_name: "ledger_entries_idem_line_uidx",
+      }),
+    ).toBe(true);
+    expect(
+      isIdempotencyUniqueViolation({
+        cause: {
+          code: "23505",
+          constraint: "ledger_entries_idem_line_uidx",
+        },
+      }),
+    ).toBe(true);
+    expect(isIdempotencyUniqueViolation({ code: "23505" })).toBe(true);
+    expect(
+      isIdempotencyUniqueViolation({
+        cause: { cause: { cause: { cause: { code: "23505" } } } },
+      }),
+    ).toBe(true);
+    expect(
+      isIdempotencyUniqueViolation({
+        cause: { cause: { cause: { cause: { cause: { code: "23505" } } } } },
+      }),
+    ).toBe(false);
+
+    expect(isIdempotencyUniqueViolation({ code: "23503" })).toBe(false);
+    expect(
+      isIdempotencyUniqueViolation({
+        code: "23505",
+        constraint_name: "credit_accounts_code_uidx",
+      }),
+    ).toBe(false);
+    expect(isIdempotencyUniqueViolation(null)).toBe(false);
+    expect(isIdempotencyUniqueViolation("23505")).toBe(false);
+  });
+
+  test("postDoubleEntryJournal handles concurrent 23505 outside transaction and re-throws unrelated errors", async () => {
+    const existingJournalId = "33333333-3333-4333-8333-333333333333";
+    const input = {
+      idempotencyKey: "topup:race_1",
+      lines: [
+        {
+          creditAccountId: acctA,
+          direction: "debit" as const,
+          amountMicro: 25_000n,
+          entryType: "topup" as const,
+        },
+        {
+          creditAccountId: acctB,
+          direction: "credit" as const,
+          amountMicro: 25_000n,
+          entryType: "topup" as const,
+        },
+      ],
+    };
+
+    const makeFakeDb = (err: unknown, existingRows: Array<{ journalId: string }>) => {
+      let selectCalls = 0;
+      const fakeDb = {
+        transaction: async () => {
+          throw err;
+        },
+        select: () => {
+          selectCalls += 1;
+          return {
+            from: () => ({
+              where: () => ({
+                limit: async () => existingRows,
+              }),
+            }),
+          };
+        },
+      } as unknown as Database;
+      return { fakeDb, getSelectCalls: () => selectCalls };
+    };
+
+    const directRace = makeFakeDb(
+      { code: "23505", constraint_name: "ledger_entries_idem_line_uidx" },
+      [{ journalId: existingJournalId }],
+    );
+    expect(await postDoubleEntryJournal(directRace.fakeDb, input)).toEqual({
+      journalId: existingJournalId,
+      duplicate: true,
+      totalMicro: 25_000n,
+      updatedBalances: {},
+    });
+    expect(directRace.getSelectCalls()).toBe(1);
+
+    const nestedRace = makeFakeDb(
+      new Error("Failed query", {
+        cause: {
+          code: "23505",
+          constraint: "ledger_entries_idem_line_uidx",
+        },
+      }),
+      [{ journalId: existingJournalId }],
+    );
+    expect(await postDoubleEntryJournal(nestedRace.fakeDb, input)).toEqual({
+      journalId: existingJournalId,
+      duplicate: true,
+      totalMicro: 25_000n,
+      updatedBalances: {},
+    });
+    expect(nestedRace.getSelectCalls()).toBe(1);
+
+    const emptyLookupRace = makeFakeDb(
+      { code: "23505", constraint_name: "ledger_entries_idem_line_uidx" },
+      [],
+    );
+    expect(await postDoubleEntryJournal(emptyLookupRace.fakeDb, input)).toEqual({
+      journalId: "",
+      duplicate: true,
+      totalMicro: 25_000n,
+      updatedBalances: {},
+    });
+    expect(emptyLookupRace.getSelectCalls()).toBe(1);
+
+    const fkError = { code: "23503", constraint_name: "ledger_entries_credit_account_id_fkey" };
+    const fkDb = makeFakeDb(fkError, [{ journalId: existingJournalId }]);
+    await expect(postDoubleEntryJournal(fkDb.fakeDb, input)).rejects.toBe(fkError);
+    expect(fkDb.getSelectCalls()).toBe(0);
+
+    const otherUniqueError = {
+      code: "23505",
+      constraint_name: "credit_accounts_code_uidx",
+    };
+    const otherUniqueDb = makeFakeDb(otherUniqueError, [{ journalId: existingJournalId }]);
+    await expect(postDoubleEntryJournal(otherUniqueDb.fakeDb, input)).rejects.toBe(
+      otherUniqueError,
+    );
+    expect(otherUniqueDb.getSelectCalls()).toBe(0);
   });
 });
 

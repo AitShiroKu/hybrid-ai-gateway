@@ -262,13 +262,15 @@ export function createRedisUsageStreamClient(
     async settleHold({ holdId, teamId, virtualKeyId, actualCostMicro }) {
       const raw = await redis.eval(
         settleScript,
-        3,
+        4,
         RedisKeys.hold(holdId),
         RedisKeys.teamBalance(teamId),
         RedisKeys.keySpend(virtualKeyId),
+        RedisKeys.holdsExpiring(),
         actualCostMicro.toString(),
         teamId,
         virtualKeyId,
+        holdId,
       );
       const parsed = parseBudgetSettleResult(raw);
       return { ok: parsed.ok, code: parsed.code };

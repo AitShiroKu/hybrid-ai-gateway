@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   BUDGET_HOLD_ERROR_CODES,
+  BUDGET_RELEASE_EXPIRED_ERROR_CODES,
   ConfigInvalidateEventSchema,
   PoolsSnapshotSchema,
   REDIS_CHANNELS,
@@ -17,6 +18,7 @@ import {
   loadLuaScript,
   minuteBucketFromMs,
   parseBudgetHoldResult,
+  parseBudgetReleaseExpiredResult,
   parseBudgetSettleResult,
   parseMicroUsd,
   thbSatangToMicroUsd,
@@ -90,6 +92,7 @@ describe("Redis key builders & Zod contracts", () => {
     expect(RedisKeys.teamBalance("t1")).toBe("gw:bal:t1");
     expect(RedisKeys.keySpend("k1")).toBe("gw:key_spend:k1");
     expect(RedisKeys.hold("h1")).toBe("gw:hold:h1");
+    expect(RedisKeys.holdsExpiring()).toBe("gw:holds:expiring");
     expect(RedisKeys.rateLimitRpm("k1", 10)).toBe("gw:rl:rpm:k1:10");
     expect(RedisKeys.rateLimitTpm("k1", 10)).toBe("gw:rl:tpm:k1:10");
     expect(RedisKeys.poolsSnapshot()).toBe("gw:pools:snapshot");
@@ -246,11 +249,14 @@ describe("Lua script loader & result parsers", () => {
     });
   });
 
-  test("budget_settle.lua loads, deletes hold first, and parses overshoot", () => {
+  test("budget_settle.lua loads, deletes hold first, removes expiring entry, and parses overshoot", () => {
     const src = loadLuaScript("budget_settle");
     expect(src).toContain("redis.call(\"DEL\", KEYS[1])");
+    expect(src).toContain("ZREM");
     expect(src).toContain("HOLD_NOT_FOUND");
     expect(src).toContain("HOLD_MISMATCH");
+    expect(src).toContain("9007199254740991");
+    expect(src).toContain("math.huge");
     expect(parseBudgetSettleResult([1, "OK", "-200", "-700", "200"])).toEqual({
       ok: true,
       code: "OK",
@@ -258,5 +264,65 @@ describe("Lua script loader & result parsers", () => {
       deltaMicro: -700n,
       overshootMicro: 200n,
     });
+  });
+
+  test("budget_release_expired.lua loads, guards safe integers, and parses results", () => {
+    const src = loadLuaScript("budget_release_expired");
+    for (const code of BUDGET_RELEASE_EXPIRED_ERROR_CODES) {
+      expect(src).toContain(code);
+    }
+    expect(src).toContain("ZSCORE");
+    expect(src).toContain("ZREM");
+    expect(src).toContain("redis.call(\"DEL\", hold_key)");
+    expect(src).toContain("9007199254740991");
+    expect(src).toContain("math.huge");
+    expect(parseBudgetReleaseExpiredResult([1, "RELEASED", "5000", "15000"])).toEqual({
+      ok: true,
+      code: "RELEASED",
+      releasedMicro: 5_000n,
+      newAvailableMicro: 15_000n,
+    });
+    expect(
+      parseBudgetReleaseExpiredResult([0, "NOT_EXPIRED", "1766130300000"]),
+    ).toEqual({
+      ok: false,
+      code: "NOT_EXPIRED",
+      detail: "1766130300000",
+    });
+    expect(
+      parseBudgetReleaseExpiredResult([
+        0,
+        "HOLD_NOT_FOUND",
+        "cleaned stale expiring member",
+      ]),
+    ).toEqual({
+      ok: false,
+      code: "HOLD_NOT_FOUND",
+      detail: "cleaned stale expiring member",
+    });
+    expect(parseBudgetReleaseExpiredResult("unexpected")).toEqual({
+      ok: false,
+      code: "INVALID_RESPONSE",
+      detail: "unexpected",
+    });
+  });
+
+  test("all three Lua scripts enforce 53-bit safe integer and non-finite guards", () => {
+    for (const name of [
+      "budget_hold",
+      "budget_settle",
+      "budget_release_expired",
+    ] as const) {
+      const src = loadLuaScript(name);
+      expect(src).toContain("9007199254740991");
+      expect(src).toContain("math.huge");
+      expect(src).toContain("^%d+$");
+    }
+    const holdSrc = loadLuaScript("budget_hold");
+    expect(holdSrc).toContain("ZADD");
+    expect(holdSrc).toContain("expires_at_ms");
+    expect(holdSrc).toContain("hold_ttl * 2");
+    expect(holdSrc).toContain("hold_ttl * 1000");
+    expect(holdSrc).toContain("MAX_SAFE_INT - hold_ttl_ms");
   });
 });
