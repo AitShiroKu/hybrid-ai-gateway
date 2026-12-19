@@ -1,0 +1,350 @@
+import { createHash } from "node:crypto";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { RedisKeys } from "@gateway/shared-types";
+import { startGatewayProcess, type GatewayProcessHandle } from "../mocks/gateway-process";
+import { TEST_INTERNAL_SECRET } from "../mocks/in-memory-repos";
+import { MockAnthropicServer } from "../mocks/mock-anthropic";
+import { MockOpenAiServer } from "../mocks/mock-openai";
+import { MockRedisServer } from "../mocks/mock-redis";
+
+function sha256Hex(raw: string): string {
+  return createHash("sha256").update(raw).digest("hex");
+}
+
+describe("E2E 02 — Sticky Session, 429 Failover, Circuit Breaker & Anthropic SSE Usage", () => {
+  let mockRedis: MockRedisServer;
+  let primaryOpenAi: MockOpenAiServer;
+  let secondaryOpenAi: MockOpenAiServer;
+  let mockAnthropic: MockAnthropicServer;
+  let gateway: GatewayProcessHandle;
+
+  const teamId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const vkeyId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const poolId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const anthPoolId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const primaryId = "10000000-0000-4000-8000-000000000001";
+  const secondaryId = "10000000-0000-4000-8000-000000000002";
+  const anthId = "10000000-0000-4000-8000-000000000003";
+  const rawVkey = "gw_live_sticky_failover_key_0002";
+  const keyHash = sha256Hex(rawVkey);
+
+  beforeAll(async () => {
+    mockRedis = new MockRedisServer();
+    await mockRedis.start();
+    primaryOpenAi = new MockOpenAiServer({
+      name: "primary",
+      expectedApiKey: "sk-primary",
+    });
+    secondaryOpenAi = new MockOpenAiServer({
+      name: "secondary",
+      expectedApiKey: "sk-secondary",
+    });
+    mockAnthropic = new MockAnthropicServer({
+      name: "anthropic-upstream",
+      expectedApiKey: "sk-ant-mock",
+      usageOverride: {
+        uncachedInputTokens: 100,
+        cacheReadInputTokens: 60,
+        cacheCreationInputTokens: 20,
+        outputTokens: 40,
+      },
+    });
+
+    gateway = await startGatewayProcess({
+      redisUrl: mockRedis.url,
+      controlPlaneUrl: "http://127.0.0.1:59998",
+      internalServiceSecret: TEST_INTERNAL_SECRET,
+      env: {
+        CIRCUIT_FAILURE_THRESHOLD: "2",
+        CIRCUIT_COOLDOWN_MS: "1000",
+        MAX_FAILOVER_ATTEMPTS: "2",
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await gateway?.stop();
+    primaryOpenAi?.close();
+    secondaryOpenAi?.close();
+    mockAnthropic?.close();
+    await mockRedis?.close();
+  });
+
+  beforeEach(async () => {
+    mockRedis.reset();
+    primaryOpenAi.reset();
+    secondaryOpenAi.reset();
+    mockAnthropic.reset();
+
+    mockRedis.setString(
+      RedisKeys.vkey(keyHash),
+      JSON.stringify({
+        id: vkeyId,
+        team_id: teamId,
+        status: "active",
+        spend_cap_micro: null,
+        allowed_models: ["*"],
+        rpm_limit: 500,
+        tpm_limit: 5_000_000,
+        pool_override_id: poolId,
+        guardrail_config: { enabled: false },
+        turn_guard_override: null,
+        expires_at_ms: null,
+      }),
+    );
+    mockRedis.setHash(RedisKeys.teamBalance(teamId), {
+      available_micro: "50000000",
+      reserved_micro: "0",
+      version: "1",
+    });
+    mockRedis.setString(
+      RedisKeys.poolsSnapshot(),
+      JSON.stringify({
+        version: 1,
+        generated_at_ms: Date.now(),
+        pools: [
+          {
+            id: poolId,
+            name: "sticky-failover-pool",
+            routing_strategy: "sticky_hash",
+            sticky_ttl_seconds: 3600,
+            turn_guard_policy: null,
+            accounts: [
+              {
+                id: primaryId,
+                name: "primary",
+                provider_type: "openai",
+                protocol: "openai_chat",
+                base_url: primaryOpenAi.baseUrl,
+                api_key: "sk-primary",
+                proxy_url: null,
+                supported_models: ["gpt-4o-mini"],
+                model_aliases: {},
+                pricing_per_1m_micro: {
+                  "gpt-4o-mini": {
+                    input: 1_000_000,
+                    cached_input: 500_000,
+                    output: 2_000_000,
+                  },
+                },
+                extra_headers: {},
+                plugin_config: {},
+                weight: 100,
+                priority: 100,
+                status: "active",
+                balance_micro: null,
+                low_balance_threshold_micro: null,
+                circuit_open_until_ms: null,
+              },
+              {
+                id: secondaryId,
+                name: "secondary",
+                provider_type: "openai",
+                protocol: "openai_chat",
+                base_url: secondaryOpenAi.baseUrl,
+                api_key: "sk-secondary",
+                proxy_url: null,
+                supported_models: ["gpt-4o-mini"],
+                model_aliases: {},
+                pricing_per_1m_micro: {
+                  "gpt-4o-mini": {
+                    input: 1_000_000,
+                    cached_input: 500_000,
+                    output: 2_000_000,
+                  },
+                },
+                extra_headers: {},
+                plugin_config: {},
+                weight: 100,
+                priority: 50,
+                status: "active",
+                balance_micro: null,
+                low_balance_threshold_micro: null,
+                circuit_open_until_ms: null,
+              },
+            ],
+          },
+          {
+            id: anthPoolId,
+            name: "anthropic-pool",
+            routing_strategy: "priority_failover",
+            sticky_ttl_seconds: 3600,
+            turn_guard_policy: null,
+            accounts: [
+              {
+                id: anthId,
+                name: "anthropic-upstream",
+                provider_type: "anthropic",
+                protocol: "anthropic_messages",
+                base_url: mockAnthropic.baseUrl,
+                api_key: "sk-ant-mock",
+                proxy_url: null,
+                supported_models: ["claude-sonnet-4-20250514"],
+                model_aliases: {},
+                pricing_per_1m_micro: {
+                  "claude-sonnet-4-20250514": {
+                    input: 3_000_000,
+                    cached_input: 300_000,
+                    output: 15_000_000,
+                  },
+                },
+                extra_headers: {},
+                plugin_config: {},
+                weight: 100,
+                priority: 100,
+                status: "active",
+                balance_micro: null,
+                low_balance_threshold_micro: null,
+                circuit_open_until_ms: null,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    mockRedis.publishEvent(
+      "gateway:config:invalidate",
+      JSON.stringify({ event: "full_reload", version: 1, ts_ms: Date.now() }),
+    );
+    await Bun.sleep(100);
+  });
+
+  test("pins consecutive sticky session requests to primary, fails over on 429, opens circuit breaker, and recovers after cooldown", async () => {
+    const sendChat = async (sessionKey: string) =>
+      fetch(`${gateway.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawVkey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "gpt-4o-mini",
+          prompt_cache_key: sessionKey,
+          max_tokens: 64,
+          messages: [{ role: "user", content: "sticky check" }],
+        }),
+      });
+
+    // 1. Healthy primary receives 4 consecutive sticky hits
+    for (let i = 0; i < 4; i++) {
+      const res = await sendChat("sess-alpha-001");
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        choices: Array<{ message: { content: string } }>;
+      };
+      expect(json.choices[0]?.message.content).toContain("primary");
+    }
+    expect(primaryOpenAi.requests.length).toBe(4);
+    expect(secondaryOpenAi.requests.length).toBe(0);
+
+    const stickyKeys = [...mockRedis.kv.keys()].filter((k) =>
+      k.startsWith("gw:sticky:"),
+    );
+    expect(stickyKeys.length).toBe(1);
+    expect(mockRedis.kv.get(stickyKeys[0]!)).toBe(primaryId);
+
+    // 2. First 429 on sticky session fails over seamlessly to secondary and re-pins sticky key
+    primaryOpenAi.injectErrorOnce({ status: 429, message: "rate limited #1" });
+    const failRes1 = await sendChat("sess-alpha-001");
+    expect(failRes1.status).toBe(200);
+    expect(
+      ((await failRes1.json()) as { choices: Array<{ message: { content: string } }> })
+        .choices[0]?.message.content,
+    ).toContain("secondary");
+    expect(primaryOpenAi.requests.length).toBe(5);
+    expect(secondaryOpenAi.requests.length).toBe(1);
+    expect(mockRedis.kv.get(stickyKeys[0]!)).toBe(secondaryId);
+
+    // 3. Second 429 on a fresh session (priority picks primary) trips CIRCUIT_FAILURE_THRESHOLD=2
+    primaryOpenAi.injectErrorOnce({ status: 429, message: "rate limited #2" });
+    const failRes2 = await sendChat("sess-cb-trip");
+    expect(failRes2.status).toBe(200);
+    expect(
+      ((await failRes2.json()) as { choices: Array<{ message: { content: string } }> })
+        .choices[0]?.message.content,
+    ).toContain("secondary");
+
+    const primaryHitsAtOpen = primaryOpenAi.requests.length;
+    expect(primaryHitsAtOpen).toBe(6);
+    expect(secondaryOpenAi.requests.length).toBe(2);
+
+    // 4. While circuit breaker is open, fresh sessions bypass primary completely
+    for (let i = 0; i < 3; i++) {
+      const res = await sendChat(`sess-open-${i}`);
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        choices: Array<{ message: { content: string } }>;
+      };
+      expect(json.choices[0]?.message.content).toContain("secondary");
+    }
+    expect(primaryOpenAi.requests.length).toBe(primaryHitsAtOpen);
+    expect(secondaryOpenAi.requests.length).toBe(5);
+
+    // 5. After cooldown (1000ms), half-open probe on a fresh session hits primary and recovers
+    await Bun.sleep(1150);
+    const recoverRes = await sendChat("sess-recover-probe");
+    expect(recoverRes.status).toBe(200);
+    const recoverJson = (await recoverRes.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(recoverJson.choices[0]?.message.content).toContain("primary");
+    expect(primaryOpenAi.requests.length).toBe(primaryHitsAtOpen + 1);
+  });
+
+  test("Anthropic SSE streaming preserves thinking blocks and normalizes cached input_tokens into gateway:usage:events", async () => {
+    // Switch key pool override to anthropic-pool
+    mockRedis.setString(
+      RedisKeys.vkey(keyHash),
+      JSON.stringify({
+        id: vkeyId,
+        team_id: teamId,
+        status: "active",
+        spend_cap_micro: null,
+        allowed_models: ["*"],
+        rpm_limit: 500,
+        tpm_limit: 5_000_000,
+        pool_override_id: anthPoolId,
+        guardrail_config: { enabled: false },
+        turn_guard_override: null,
+        expires_at_ms: null,
+      }),
+    );
+    mockRedis.publishEvent(
+      "gateway:config:invalidate",
+      JSON.stringify({ event: "vkey_updated", entity_id: keyHash, version: 2, ts_ms: Date.now() }),
+    );
+    await Bun.sleep(80);
+
+    const res = await fetch(`${gateway.baseUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "x-api-key": rawVkey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 128,
+        stream: true,
+        thinking: { type: "enabled", budget_tokens: 1024 },
+        messages: [{ role: "user", content: "Think and reply" }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    const sseBody = await res.text();
+    expect(sseBody).toContain("thinking_delta");
+    expect(sseBody).toContain("anthropic stream from anthropic-upstream");
+    expect(sseBody).toContain("message_delta");
+
+    await Bun.sleep(80);
+    const events = mockRedis.getStreamEntries("gateway:usage:events");
+    expect(events.length).toBeGreaterThanOrEqual(1);
+    const latest = events[events.length - 1]!.fields;
+    // Canonical input_tokens = uncached (100) + cache_read (60) + cache_creation (20) = 180
+    expect(latest.input_tokens).toBe("180");
+    expect(latest.cached_tokens).toBe("60");
+    expect(latest.output_tokens).toBe("40");
+  });
+});

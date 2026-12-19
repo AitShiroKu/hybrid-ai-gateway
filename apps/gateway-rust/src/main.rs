@@ -1,14 +1,15 @@
-use axum::{routing::get, Json, Router};
-use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-async fn health() -> Json<Value> {
-    Json(json!({
-        "status": "ok",
-        "redis": "uninitialized",
-        "snapshot_version": 0
-    }))
-}
+use gateway_rust::{
+    budget::RedisBudgetBackend,
+    build_router,
+    config::GatewayConfig,
+    config_cache::{ConfigCache, RedisConfigStore},
+    pool::RedisStickyStore,
+    state::AppState,
+    telemetry::RedisUsageSink,
+};
 
 #[tokio::main]
 async fn main() {
@@ -20,14 +21,27 @@ async fn main() {
         .json()
         .init();
 
-    let port: u16 = std::env::var("GATEWAY_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8080);
+    let cfg = GatewayConfig::from_env();
+    let redis_cfg = deadpool_redis::Config::from_url(&cfg.redis_url);
+    let redis_pool = redis_cfg
+        .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+        .expect("failed to create redis pool from REDIS_URL");
 
-    let app = Router::new().route("/health", get(health));
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    tracing::info!(%addr, "gateway-rust stub listening");
+    let store = Arc::new(RedisConfigStore::new(redis_pool.clone()));
+    let cache = Arc::new(ConfigCache::new(store));
+    cache.warm_up().await;
+    let _pubsub_handle = Arc::clone(&cache).spawn_pubsub_listener(cfg.redis_url.clone());
+
+    let budget = Arc::new(RedisBudgetBackend::new(redis_pool.clone()));
+    let sticky = Arc::new(RedisStickyStore::new(redis_pool.clone()));
+    let telemetry = Arc::new(RedisUsageSink::new(redis_pool, cfg.stream_max_len));
+
+    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
+        .parse()
+        .expect("invalid GATEWAY_HOST:GATEWAY_PORT");
+    let app = build_router(AppState::new(cfg, cache, budget, sticky, telemetry));
+
+    tracing::info!(%addr, "gateway-rust data plane listening");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
