@@ -1,0 +1,16 @@
+{
+  "name": "@gateway/tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@gateway/db": "workspace:*",
+    "@gateway/shared-types": "workspace:*",
+    "ioredis": "^5.6.0",
+    "zod": "^3.24.2"
+  }
+}

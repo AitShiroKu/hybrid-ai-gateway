@@ -1,0 +1,116 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: hybrid-gw-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gateway}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gateway}
+      POSTGRES_DB: ${POSTGRES_DB:-hybrid_gateway}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gateway} -d ${POSTGRES_DB:-hybrid_gateway}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: hybrid-gw-redis
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  control-plane:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: apps/control-plane/Dockerfile
+    container_name: hybrid-gw-control-plane
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CONTROL_PLANE_PORT: ${CONTROL_PLANE_PORT:-3001}
+      DATABASE_URL: postgres://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-gateway}@postgres:5432/${POSTGRES_DB:-hybrid_gateway}
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "${CONTROL_PLANE_PORT:-3001}:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  gateway-rust:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: apps/gateway-rust/Dockerfile
+    container_name: hybrid-gw-rust
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GATEWAY_PORT: ${GATEWAY_PORT:-8080}
+      REDIS_URL: redis://redis:6379
+      CONTROL_PLANE_URL: http://control-plane:${CONTROL_PLANE_PORT:-3001}
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+      control-plane:
+        condition: service_started
+    restart: unless-stopped
+
+  workers:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: apps/workers/Dockerfile
+    container_name: hybrid-gw-workers
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-gateway}@postgres:5432/${POSTGRES_DB:-hybrid_gateway}
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web-dashboard:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: apps/web-dashboard/Dockerfile
+    container_name: hybrid-gw-dashboard
+    environment:
+      DASHBOARD_PORT: ${DASHBOARD_PORT:-5173}
+      VITE_CONTROL_PLANE_URL: http://localhost:${CONTROL_PLANE_PORT:-3001}
+    ports:
+      - "${DASHBOARD_PORT:-5173}:5173"
+    depends_on:
+      control-plane:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
