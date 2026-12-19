@@ -5,6 +5,7 @@ import {
   PluginRunner,
   createPostgresAccountRepository,
   createRedisAvailabilityPublisher,
+  createRedisVersionCounter,
 } from "./plugin-runner";
 import {
   UsageStreamConsumer,
@@ -71,9 +72,12 @@ async function main(): Promise<void> {
   const pluginRunner = new PluginRunner({
     repo: createPostgresAccountRepository(sqlClient, secretEncryptionKey),
     publisher: createRedisAvailabilityPublisher(redisPub),
+    versionCounter: createRedisVersionCounter(redisPub),
     defaultIntervalMs: intEnv("PLUGIN_INTERVAL_MS", 5 * 60_000),
     defaultJitterMinMs: intEnv("PLUGIN_JITTER_MIN_MS", 1_000),
     defaultJitterMaxMs: intEnv("PLUGIN_JITTER_MAX_MS", 15_000),
+    checkinCooldownMs: intEnv("PLUGIN_CHECKIN_COOLDOWN_MS", 24 * 60 * 60 * 1000),
+    concurrency: intEnv("PLUGIN_CONCURRENCY", 4),
     logger,
   });
 

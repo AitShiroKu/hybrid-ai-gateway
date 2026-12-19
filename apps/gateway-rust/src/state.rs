@@ -31,6 +31,7 @@ impl AppState {
             config.circuit_cooldown_ms,
         ));
         let clients = Arc::new(ProxyClientPool::new(config.request_timeout_seconds));
+        cache.attach_client_pool(Arc::clone(&clients));
         Self {
             config: Arc::new(config),
             cache,

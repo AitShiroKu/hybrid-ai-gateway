@@ -43,7 +43,10 @@ export interface CreateProxiedFetchOptions {
   requireProxy?: boolean;
   defaultTimeoutMs?: number;
   /** Optional custom agent factory for unit tests. */
-  agentFactory?: (proxyUrl: string) => ProxyAgentInstance;
+  agentFactory?: (
+    proxyUrl: string,
+    targetProtocol?: "http:" | "https:",
+  ) => ProxyAgentInstance;
 }
 
 const SUPPORTED_PROXY_PROTOCOLS = new Set([
@@ -72,11 +75,13 @@ export function sanitizeProxyUrl(proxyUrl: string): string {
   }
 }
 
-/**
- * Creates a strict per-account HTTP/HTTPS/SOCKS5/SOCKS5H proxy agent.
- * Fails closed on empty, malformed, or unsupported proxy URLs.
- */
-export function createProxyAgent(proxyUrl: string): ProxyAgentInstance {
+interface ParsedProxyUrl {
+  normalized: string;
+  protocol: string;
+  isSocks: boolean;
+}
+
+function parseAndValidateProxyUrl(proxyUrl: string): ParsedProxyUrl {
   if (typeof proxyUrl !== "string" || proxyUrl.trim().length === 0) {
     throw new ProxyConfigError(
       "EMPTY_PROXY_URL",
@@ -119,20 +124,44 @@ export function createProxyAgent(proxyUrl: string): ProxyAgentInstance {
     }
   }
 
-  const normalized = parsed.toString();
-  if (protocol === "http:") {
-    return new HttpProxyAgent(normalized);
+  return {
+    normalized: parsed.toString(),
+    protocol,
+    isSocks: protocol.startsWith("socks"),
+  };
+}
+
+/**
+ * Creates a strict per-account HTTP/HTTPS/SOCKS5/SOCKS5H proxy agent.
+ * Uses HttpsProxyAgent (CONNECT tunnel) for HTTPS targets over HTTP/HTTPS proxies,
+ * HttpProxyAgent for HTTP targets over HTTP/HTTPS proxies, and SocksProxyAgent for SOCKS*.
+ * Fails closed on empty, malformed, or unsupported proxy URLs.
+ */
+export function createProxyAgent(
+  proxyUrl: string,
+  targetProtocol?: "http:" | "https:",
+): ProxyAgentInstance {
+  const { normalized, protocol, isSocks } = parseAndValidateProxyUrl(proxyUrl);
+
+  if (isSocks) {
+    // socks:, socks4:, socks4a:, socks5:, socks5h:
+    return new SocksProxyAgent(normalized);
   }
-  if (protocol === "https:") {
+
+  if (
+    targetProtocol === "https:" ||
+    (targetProtocol === undefined && protocol === "https:")
+  ) {
     return new HttpsProxyAgent(normalized);
   }
-  // socks:, socks4:, socks4a:, socks5:, socks5h:
-  return new SocksProxyAgent(normalized);
+
+  return new HttpProxyAgent(normalized);
 }
 
 /**
  * Creates a fetch-like function whose every HTTP/HTTPS request strictly binds
  * to the per-account proxy Agent via Node http.request / https.request.
+ * Maintains per-target-protocol cached agents (or a single shared agent for SOCKS*).
  * Never silently falls back to a direct connection when proxyUrl is configured.
  */
 export function createProxiedFetch(
@@ -144,9 +173,12 @@ export function createProxiedFetch(
   proxyUrlSanitized: string | null;
 } {
   const defaultTimeoutMs = options.defaultTimeoutMs ?? 15_000;
+  const factory = options.agentFactory ?? createProxyAgent;
 
-  let agent: ProxyAgentInstance | null = null;
+  let parsedProxy: ParsedProxyUrl | null = null;
   let proxyUrlSanitized: string | null = null;
+  const agentsByProtocol = new Map<"http:" | "https:", ProxyAgentInstance>();
+  let sharedSocksAgent: ProxyAgentInstance | null = null;
 
   if (proxyUrl === null || proxyUrl === undefined) {
     if (options.requireProxy) {
@@ -156,11 +188,31 @@ export function createProxiedFetch(
       );
     }
   } else {
-    // Any configured string (including whitespace/malformed) fails closed!
-    const factory = options.agentFactory ?? createProxyAgent;
-    agent = factory(proxyUrl);
+    // Eagerly validate any configured string (including whitespace/malformed) so we fail closed immediately.
+    parsedProxy = parseAndValidateProxyUrl(proxyUrl);
     proxyUrlSanitized = sanitizeProxyUrl(proxyUrl);
   }
+
+  const getAgentForTarget = (
+    targetProtocol: "http:" | "https:",
+  ): ProxyAgentInstance | false => {
+    if (proxyUrl === null || proxyUrl === undefined || !parsedProxy) {
+      return false;
+    }
+    if (parsedProxy.isSocks) {
+      if (!sharedSocksAgent) {
+        sharedSocksAgent = factory(proxyUrl, targetProtocol);
+      }
+      return sharedSocksAgent;
+    }
+    const cached = agentsByProtocol.get(targetProtocol);
+    if (cached) {
+      return cached;
+    }
+    const created = factory(proxyUrl, targetProtocol);
+    agentsByProtocol.set(targetProtocol, created);
+    return created;
+  };
 
   const proxiedFetch: ProxiedFetch = (rawUrl, init = {}) => {
     let target: URL;
@@ -181,7 +233,8 @@ export function createProxiedFetch(
       );
     }
 
-    const transport = target.protocol === "https:" ? https : http;
+    const targetProtocol = target.protocol as "http:" | "https:";
+    const transport = targetProtocol === "https:" ? https : http;
     const method = (init.method ?? "GET").toUpperCase();
     const timeoutMs = init.timeoutMs ?? defaultTimeoutMs;
     const headers: Record<string, string> = { ...(init.headers ?? {}) };
@@ -202,15 +255,15 @@ export function createProxiedFetch(
     return new Promise<ProxiedResponse>((resolve, reject) => {
       const req = transport.request(
         {
-          protocol: target.protocol,
+          protocol: targetProtocol,
           hostname: target.hostname,
-          port: target.port || (target.protocol === "https:" ? 443 : 80),
+          port: target.port || (targetProtocol === "https:" ? 443 : 80),
           path: `${target.pathname}${target.search}`,
           method,
           headers,
-          // Strictly bind the per-account proxy agent; pass false when no proxy
-          // configured so we never accidentally reuse a mutated global agent.
-          agent: agent ?? false,
+          // Strictly bind the per-account proxy agent selected for target.protocol;
+          // pass false when no proxy is configured so we never reuse a mutated global agent.
+          agent: getAgentForTarget(targetProtocol),
           timeout: timeoutMs,
           signal: init.signal,
         },
@@ -262,5 +315,16 @@ export function createProxiedFetch(
     });
   };
 
-  return { fetch: proxiedFetch, agent, proxyUrlSanitized };
+  return {
+    fetch: proxiedFetch,
+    get agent() {
+      return (
+        sharedSocksAgent ??
+        agentsByProtocol.get("https:") ??
+        agentsByProtocol.get("http:") ??
+        null
+      );
+    },
+    proxyUrlSanitized,
+  };
 }

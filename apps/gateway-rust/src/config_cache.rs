@@ -8,6 +8,7 @@ use dashmap::DashMap;
 use futures_util::StreamExt;
 use redis::AsyncCommands;
 
+use crate::proxy_clients::ProxyClientPool;
 use crate::types::{
     redis_key_account_avail, redis_key_vkey, AccountAvailability, ConfigInvalidateEvent,
     ConfigInvalidateEventType, PoolsSnapshot, VirtualKeyCache, CHANNEL_CONFIG_INVALIDATE,
@@ -179,6 +180,7 @@ pub struct ConfigCache {
     vkeys: DashMap<String, VirtualKeyCache>,
     account_avail: DashMap<String, AccountAvailability>,
     pools: tokio::sync::RwLock<PoolsSnapshot>,
+    client_pool: RwLock<Option<Arc<ProxyClientPool>>>,
 }
 
 impl ConfigCache {
@@ -188,11 +190,16 @@ impl ConfigCache {
             vkeys: DashMap::new(),
             account_avail: DashMap::new(),
             pools: tokio::sync::RwLock::new(PoolsSnapshot::default()),
+            client_pool: RwLock::new(None),
         }
     }
 
+    pub fn attach_client_pool(&self, pool: Arc<ProxyClientPool>) {
+        *self.client_pool.write().unwrap() = Some(pool);
+    }
+
     pub async fn warm_up(&self) {
-        self.reload_pools().await;
+        self.reload_pools_with_force(true).await;
     }
 
     pub async fn snapshot_version(&self) -> u64 {
@@ -217,6 +224,10 @@ impl ConfigCache {
     }
 
     pub async fn reload_pools(&self) {
+        self.reload_pools_with_force(false).await;
+    }
+
+    pub async fn reload_pools_with_force(&self, force: bool) {
         if let Some(snap) = self.store.fetch_pools_snapshot().await {
             // Also refresh live availability entries for all accounts in snapshot
             let account_ids: Vec<String> = snap
@@ -225,11 +236,25 @@ impl ConfigCache {
                 .flat_map(|p| p.accounts.iter().map(|a| a.id.clone()))
                 .collect();
             let version = snap.version;
-            *self.pools.write().await = snap;
+            {
+                let mut pools = self.pools.write().await;
+                if !force && pools.version > 0 && version < pools.version {
+                    tracing::warn!(
+                        current_version = pools.version,
+                        stale_version = version,
+                        "ignoring stale gw:pools:snapshot version"
+                    );
+                    return;
+                }
+                if let Some(pool) = self.client_pool.read().unwrap().clone() {
+                    pool.evict_stale_for_snapshot(&snap);
+                }
+                *pools = snap;
+            }
             for id in account_ids {
                 self.reload_account_availability(&id).await;
             }
-            tracing::info!(version, "reloaded gw:pools:snapshot into hot-path cache");
+            tracing::info!(version, force, "reloaded gw:pools:snapshot into hot-path cache");
         }
     }
 
@@ -271,13 +296,13 @@ impl ConfigCache {
                 }
             }
             ConfigInvalidateEventType::PoolUpdated => {
-                self.reload_pools().await;
+                self.reload_pools_with_force(false).await;
             }
             ConfigInvalidateEventType::AccountAvailability => {
                 if let Some(account_id) = evt.entity_id.as_deref() {
                     self.reload_account_availability(account_id).await;
                 } else {
-                    self.reload_pools().await;
+                    self.reload_pools_with_force(false).await;
                 }
             }
             ConfigInvalidateEventType::BalanceUpdated => {
@@ -286,7 +311,7 @@ impl ConfigCache {
             ConfigInvalidateEventType::FullReload => {
                 self.vkeys.clear();
                 self.account_avail.clear();
-                self.reload_pools().await;
+                self.reload_pools_with_force(true).await;
             }
         }
     }
@@ -317,7 +342,7 @@ impl ConfigCache {
                             );
                             // Full sync after (re)connecting so we never miss updates during downtime
                             self.vkeys.clear();
-                            self.reload_pools().await;
+                            self.reload_pools_with_force(true).await;
 
                             let mut stream = pubsub.on_message();
                             while let Some(msg) = stream.next().await {

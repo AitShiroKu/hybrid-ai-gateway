@@ -83,8 +83,9 @@ export async function reconcilePendingPromptPayOrders(deps: {
           description: "PromptPay order credited via reconciliation",
         });
         if (!result.duplicate) {
-          await deps.redisSync.syncTeamBalance(
+          await deps.redisSync.creditTeamBalance(
             result.order.teamId,
+            result.order.amountMicro,
             result.newTeamBalanceMicro,
           );
           creditedCount += 1;
@@ -363,8 +364,9 @@ export function createBillingRoutes(deps: BillingRoutesDeps) {
               metadata: { stripe_event_type: event.type },
             });
             if (!result.duplicate) {
-              await deps.redisSync.syncTeamBalance(
+              await deps.redisSync.creditTeamBalance(
                 result.order.teamId,
+                result.order.amountMicro,
                 result.newTeamBalanceMicro,
               );
             }
@@ -534,8 +536,9 @@ export function createBillingRoutes(deps: BillingRoutesDeps) {
           });
 
           if (!result.duplicate) {
-            await deps.redisSync.syncTeamBalance(
+            await deps.redisSync.creditTeamBalance(
               result.order.teamId,
+              result.order.amountMicro,
               result.newTeamBalanceMicro,
             );
           }
@@ -668,8 +671,9 @@ export function createBillingRoutes(deps: BillingRoutesDeps) {
           });
 
           if (!completed.duplicate) {
-            await deps.redisSync.syncTeamBalance(
+            await deps.redisSync.creditTeamBalance(
               completed.order.teamId,
+              completed.order.amountMicro,
               completed.newTeamBalanceMicro,
             );
           }

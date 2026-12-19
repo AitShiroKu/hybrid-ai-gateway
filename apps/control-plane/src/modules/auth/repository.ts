@@ -88,6 +88,7 @@ export interface AuthRepository {
     teamName: string;
   }): Promise<{ user: UserRecord; team: TeamMembershipRecord }>;
   listKeysByTeam(teamId: string): Promise<VirtualKeyRecord[]>;
+  listAllActiveKeys?(): Promise<VirtualKeyRecord[]>;
   findKeyById(id: string): Promise<VirtualKeyRecord | null>;
   createKey(input: CreateVirtualKeyInput): Promise<VirtualKeyRecord>;
   updateKey(
@@ -315,6 +316,16 @@ export class PostgresAuthRepository implements AuthRepository {
       SELECT *
       FROM virtual_keys
       WHERE team_id = ${teamId}
+      ORDER BY created_at DESC
+    `;
+    return rows.map(mapKeyRow);
+  }
+
+  async listAllActiveKeys(): Promise<VirtualKeyRecord[]> {
+    const rows = await this.sql<RawKeyDbRow[]>`
+      SELECT *
+      FROM virtual_keys
+      WHERE status = 'active'
       ORDER BY created_at DESC
     `;
     return rows.map(mapKeyRow);

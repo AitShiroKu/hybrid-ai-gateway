@@ -26,6 +26,7 @@ interface XingchiPluginConfig {
   fallbackBillingPath: string;
   healthPath: string;
   quotaPerUsd: bigint;
+  extraHeaders: Record<string, string>;
 }
 
 function getString(
@@ -66,6 +67,16 @@ function readConfig(account: PluginAccountRecord): XingchiPluginConfig {
     }
   }
 
+  const extraHeaders: Record<string, string> = {};
+  if (isRecord(cfg.extra_headers)) {
+    for (const [key, value] of Object.entries(cfg.extra_headers)) {
+      const trimmedKey = key.trim();
+      if (trimmedKey.length > 0 && typeof value === "string") {
+        extraHeaders[trimmedKey] = value;
+      }
+    }
+  }
+
   return {
     checkinBaseUrl,
     checkinToken,
@@ -74,7 +85,25 @@ function readConfig(account: PluginAccountRecord): XingchiPluginConfig {
     fallbackBillingPath,
     healthPath,
     quotaPerUsd,
+    extraHeaders,
   };
+}
+
+function safeExtractBalanceMicro(
+  payload: unknown,
+  quotaPerUsd: bigint,
+): { ok: true; balanceMicro: bigint | null } | { ok: false; error: string } {
+  try {
+    return { ok: true, balanceMicro: extractBalanceMicro(payload, quotaPerUsd) };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : "Malformed balance value in response",
+    };
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -174,6 +203,7 @@ export const xingchiPlugin: ProviderPlugin = {
     const response = await ctx.proxiedFetch(url, {
       method: "POST",
       headers: {
+        ...cfg.extraHeaders,
         Authorization: `Bearer ${cfg.checkinToken}`,
         Accept: "application/json",
         "Content-Type": "application/json",
@@ -193,9 +223,10 @@ export const xingchiPlugin: ProviderPlugin = {
     }
 
     if (looksAlreadyCheckedIn(response.status, rawText)) {
-      const balanceMicro = parsed
-        ? extractBalanceMicro(parsed, cfg.quotaPerUsd)
-        : null;
+      const extracted = parsed
+        ? safeExtractBalanceMicro(parsed, cfg.quotaPerUsd)
+        : { ok: true as const, balanceMicro: null };
+      const balanceMicro = extracted.ok ? extracted.balanceMicro : null;
       ctx.logger.info(
         `[xingchi] Account "${account.name}" already checked in today`,
         { account_id: account.id, status: response.status },
@@ -223,16 +254,29 @@ export const xingchiPlugin: ProviderPlugin = {
       };
     }
 
+    if (!parsed) {
+      ctx.logger.warn(
+        `[xingchi] Check-in returned non-JSON HTTP ${response.status} body for account "${account.name}"`,
+        { account_id: account.id, status: response.status },
+      );
+      return {
+        ok: false,
+        checkedIn: false,
+        message: `Check-in returned non-JSON response (HTTP ${response.status})`,
+      };
+    }
+
     // Some relay APIs return HTTP 200 with { success: false, message: "already checked in" }.
-    if (parsed && parsed.success === false) {
+    if (parsed.success === false) {
       const msg = String(parsed.message ?? parsed.error ?? "Check-in rejected");
+      const extracted = safeExtractBalanceMicro(parsed, cfg.quotaPerUsd);
       if (looksAlreadyCheckedIn(response.status, msg)) {
         return {
           ok: true,
           checkedIn: false,
           alreadyCheckedIn: true,
           message: msg,
-          balanceMicro: extractBalanceMicro(parsed, cfg.quotaPerUsd),
+          balanceMicro: extracted.ok ? extracted.balanceMicro : null,
           raw: parsed,
         };
       }
@@ -244,9 +288,16 @@ export const xingchiPlugin: ProviderPlugin = {
       };
     }
 
-    const balanceMicro = parsed
-      ? extractBalanceMicro(parsed, cfg.quotaPerUsd)
-      : null;
+    const extracted = safeExtractBalanceMicro(parsed, cfg.quotaPerUsd);
+    if (!extracted.ok) {
+      return {
+        ok: false,
+        checkedIn: false,
+        message: `Check-in returned malformed balance value: ${extracted.error}`,
+        raw: parsed,
+      };
+    }
+    const balanceMicro = extracted.balanceMicro;
 
     ctx.logger.info(`[xingchi] Check-in succeeded for account "${account.name}"`, {
       account_id: account.id,
@@ -274,18 +325,39 @@ export const xingchiPlugin: ProviderPlugin = {
     const quotaRes = await ctx.proxiedFetch(quotaUrl, {
       method: "GET",
       headers: {
+        ...cfg.extraHeaders,
         Authorization: `Bearer ${primaryToken}`,
         Accept: "application/json",
       },
     });
 
     if (quotaRes.ok) {
-      const body = await quotaRes.json<unknown>();
-      const balanceMicro = extractBalanceMicro(body, cfg.quotaPerUsd);
-      if (balanceMicro !== null) {
+      let body: unknown;
+      try {
+        body = await quotaRes.json<unknown>();
+      } catch (err) {
+        return {
+          ok: false,
+          balanceMicro: null,
+          currency: "USD",
+          source: cfg.quotaPath,
+          message: `Quota endpoint returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const extracted = safeExtractBalanceMicro(body, cfg.quotaPerUsd);
+      if (!extracted.ok) {
+        return {
+          ok: false,
+          balanceMicro: null,
+          currency: "USD",
+          source: cfg.quotaPath,
+          message: `Quota endpoint returned malformed balance value: ${extracted.error}`,
+        };
+      }
+      if (extracted.balanceMicro !== null) {
         return {
           ok: true,
-          balanceMicro,
+          balanceMicro: extracted.balanceMicro,
           currency: "USD",
           source: cfg.quotaPath,
         };
@@ -313,21 +385,49 @@ export const xingchiPlugin: ProviderPlugin = {
       const fbRes = await ctx.proxiedFetch(fallbackUrl, {
         method: "GET",
         headers: {
+          ...cfg.extraHeaders,
           Authorization: `Bearer ${account.apiKey}`,
           Accept: "application/json",
         },
       });
       if (fbRes.ok) {
-        const body = await fbRes.json<unknown>();
-        const balanceMicro = extractBalanceMicro(body, cfg.quotaPerUsd);
-        if (balanceMicro !== null) {
+        let body: unknown;
+        try {
+          body = await fbRes.json<unknown>();
+        } catch (err) {
+          return {
+            ok: false,
+            balanceMicro: null,
+            currency: "USD",
+            source: cfg.fallbackBillingPath,
+            message: `Fallback billing endpoint returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+        const extracted = safeExtractBalanceMicro(body, cfg.quotaPerUsd);
+        if (!extracted.ok) {
+          return {
+            ok: false,
+            balanceMicro: null,
+            currency: "USD",
+            source: cfg.fallbackBillingPath,
+            message: `Fallback billing endpoint returned malformed balance value: ${extracted.error}`,
+          };
+        }
+        if (extracted.balanceMicro !== null) {
           return {
             ok: true,
-            balanceMicro,
+            balanceMicro: extracted.balanceMicro,
             currency: "USD",
             source: cfg.fallbackBillingPath,
           };
         }
+        return {
+          ok: false,
+          balanceMicro: null,
+          currency: "USD",
+          source: cfg.fallbackBillingPath,
+          message: "Fallback billing endpoint returned no recognizable balance field",
+        };
       }
       return {
         ok: false,
@@ -359,6 +459,7 @@ export const xingchiPlugin: ProviderPlugin = {
       const res = await ctx.proxiedFetch(url, {
         method: "GET",
         headers: {
+          ...cfg.extraHeaders,
           Authorization: `Bearer ${account.apiKey}`,
           Accept: "application/json",
         },

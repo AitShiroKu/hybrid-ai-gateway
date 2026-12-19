@@ -124,4 +124,11 @@ export const BUDGET_RELEASE_EXPIRED_ERROR_CODES = [
 export type BudgetReleaseExpiredErrorCode =
   (typeof BUDGET_RELEASE_EXPIRED_ERROR_CODES)[number];
 
+export const BUDGET_CREDIT_ERROR_CODES = [
+  "INVALID_ARGUMENT",
+  "OVERFLOW",
+] as const;
+export type BudgetCreditErrorCode =
+  (typeof BUDGET_CREDIT_ERROR_CODES)[number];
+
 export const SECRET_ENC_PREFIX = "enc:v1:";

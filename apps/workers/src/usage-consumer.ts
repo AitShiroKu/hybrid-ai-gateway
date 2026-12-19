@@ -2,6 +2,7 @@ import type Redis from "ioredis";
 import {
   calculateUsageCostMicro,
   loadLuaScript,
+  parseBudgetCreditResult,
   parseBudgetSettleResult,
   parseMicroUsd,
   REDIS_CONSUMER_GROUPS,
@@ -25,6 +26,7 @@ type SqlClient = ReturnType<typeof createDb>["client"];
 export interface StreamMessage {
   id: string;
   fields: Record<string, string>;
+  deliveryCount?: number;
 }
 
 export interface UsageStreamRedisClient {
@@ -52,6 +54,7 @@ export interface UsageStreamRedisClient {
     actualCostMicro: bigint;
   }): Promise<{ ok: boolean; code: string }>;
   syncTeamBalance(teamId: string, ledgerBalanceMicro: bigint): Promise<void>;
+  adjustTeamBalanceDelta?(teamId: string, deltaMicro: bigint): Promise<void>;
 }
 
 export interface RecordUsageInput {
@@ -105,12 +108,31 @@ export interface UsageStreamConsumerOptions {
   batchSize?: number;
   blockMs?: number;
   claimIdleMs?: number;
+  maxDeliveryAttempts?: number;
   logger?: PluginLogger;
 }
 
 const DEFAULT_BATCH_SIZE = 50;
 const DEFAULT_BLOCK_MS = 2_000;
 const DEFAULT_CLAIM_IDLE_MS = 30_000;
+const DEFAULT_MAX_DELIVERY_ATTEMPTS = 5;
+
+/**
+ * Identifies non-transient PostgreSQL SQLSTATE errors (data exceptions 22xxx and
+ * integrity constraint violations 23xxx, excluding idempotent unique violation 23505)
+ * by inspecting err and nested .cause links up to depth 4.
+ */
+export function isNonTransientPostgresError(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth <= 4 && current !== null && typeof current === "object"; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && (code.startsWith("22") || code.startsWith("23"))) {
+      return code !== "23505";
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
 
 function parseFlatStreamFields(raw: string[]): Record<string, string> {
   const fields: Record<string, string> = {};
@@ -131,38 +153,77 @@ function isUuid(value: string): boolean {
 }
 
 /**
- * Reconciles gw:bal:{team_id} without inflating balances when concurrent in-flight
- * holds or newer settled charges exist in Redis.
+ * Atomically adjusts an existing team balance hash by a signed safe 53-bit integer delta.
+ * No-ops when the balance key/field is missing or when delta is zero.
  */
-const SYNC_TEAM_BALANCE_LUA = `
-local bal_key = KEYS[1]
-local ledger_bal = tonumber(ARGV[1])
-if ledger_bal == nil then
-  return { 0, "INVALID_ARGUMENT" }
+const ADJUST_TEAM_BALANCE_DELTA_LUA = `
+local MAX_SAFE_INT = 9007199254740991
+
+local function fmt_int(n)
+  if n == 0 then
+    return "0"
+  end
+  return string.format("%.0f", n)
 end
-local cur_avail = redis.call("HGET", bal_key, "available_micro")
-local cur_reserved = tonumber(redis.call("HGET", bal_key, "reserved_micro") or "0") or 0
-if cur_reserved < 0 then
-  cur_reserved = 0
+
+local function parse_signed_safe_int(raw)
+  if type(raw) ~= "string" or raw:match("^-?%d+$") == nil then
+    return nil
+  end
+  local n = tonumber(raw)
+  if n == nil or n ~= n or n == math.huge or n == -math.huge then
+    return nil
+  end
+  if n < -MAX_SAFE_INT or n > MAX_SAFE_INT or math.floor(n) ~= n then
+    return nil
+  end
+  if n == 0 then
+    return 0
+  end
+  return n
 end
-local target_avail = ledger_bal - cur_reserved
-if not cur_avail then
-  redis.call("HSET", bal_key, "available_micro", string.format("%.0f", target_avail), "reserved_micro", string.format("%.0f", cur_reserved), "version", "1")
-  return { 1, "INITIALIZED" }
+
+local bal_key = KEYS[1] or ""
+if bal_key == "" then
+  return { 0, "INVALID_ARGUMENT", "balance key required" }
 end
-local avail_num = tonumber(cur_avail) or 0
-if target_avail < avail_num then
-  redis.call("HSET", bal_key, "available_micro", string.format("%.0f", target_avail))
-  redis.call("HINCRBY", bal_key, "version", 1)
-  return { 1, "CLAMPED_DOWN" }
+
+local delta = parse_signed_safe_int(ARGV[1])
+if delta == nil then
+  return { 0, "INVALID_ARGUMENT", "delta_micro must be signed safe integer" }
 end
-return { 1, "KEPT" }
+
+if delta == 0 then
+  return { 1, "NOOP" }
+end
+
+local cur_avail_raw = redis.call("HGET", bal_key, "available_micro")
+if redis.call("EXISTS", bal_key) ~= 1 or cur_avail_raw == false then
+  return { 1, "MISSING" }
+end
+
+local cur_avail = parse_signed_safe_int(cur_avail_raw)
+if cur_avail == nil then
+  return { 0, "INVALID_ARGUMENT", "stored available_micro must be signed safe integer" }
+end
+
+if delta > 0 and cur_avail > MAX_SAFE_INT - delta then
+  return { 0, "OVERFLOW", "available_micro would exceed safe 53-bit int" }
+end
+if delta < 0 and cur_avail < -MAX_SAFE_INT - delta then
+  return { 0, "OVERFLOW", "available_micro would underflow safe 53-bit int" }
+end
+
+local new_avail = redis.call("HINCRBY", bal_key, "available_micro", fmt_int(delta))
+local new_ver = redis.call("HINCRBY", bal_key, "version", 1)
+return { 1, "ADJUSTED", fmt_int(new_avail), fmt_int(new_ver) }
 `;
 
 export function createRedisUsageStreamClient(
   redis: Redis,
 ): UsageStreamRedisClient {
   const settleScript = loadLuaScript("budget_settle");
+  const creditScript = loadLuaScript("budget_credit");
 
   return {
     async ensureGroup(stream, group) {
@@ -215,9 +276,17 @@ export function createRedisUsageStreamClient(
         return [];
       }
 
-      const staleIds = pending
-        .filter((entry) => Number(entry[2]) >= minIdleMs)
-        .map((entry) => entry[0]);
+      const deliveryCounts = new Map<string, number>();
+      const staleIds: string[] = [];
+      for (const entry of pending) {
+        if (Number(entry[2]) >= minIdleMs) {
+          staleIds.push(entry[0]);
+          const count = Number(entry[3]);
+          if (Number.isFinite(count) && count >= 0) {
+            deliveryCounts.set(entry[0], count);
+          }
+        }
+      }
       if (staleIds.length === 0) {
         return [];
       }
@@ -241,6 +310,7 @@ export function createRedisUsageStreamClient(
           out.push({
             id: item[0],
             fields: parseFlatStreamFields(item[1]),
+            deliveryCount: deliveryCounts.get(item[0]),
           });
         }
       }
@@ -277,12 +347,38 @@ export function createRedisUsageStreamClient(
     },
 
     async syncTeamBalance(teamId, ledgerBalanceMicro) {
-      await redis.eval(
-        SYNC_TEAM_BALANCE_LUA,
+      const raw = await redis.eval(
+        creditScript,
         1,
         RedisKeys.teamBalance(teamId),
+        "0",
         ledgerBalanceMicro.toString(),
       );
+      const parsed = parseBudgetCreditResult(raw);
+      if (!parsed.ok) {
+        throw new Error(
+          `budget_credit failed for team ${teamId}: ${parsed.code} (${parsed.detail})`,
+        );
+      }
+    },
+
+    async adjustTeamBalanceDelta(teamId, deltaMicro) {
+      if (deltaMicro === 0n) {
+        return;
+      }
+      const raw = await redis.eval(
+        ADJUST_TEAM_BALANCE_DELTA_LUA,
+        1,
+        RedisKeys.teamBalance(teamId),
+        deltaMicro.toString(),
+      );
+      if (!Array.isArray(raw) || Number(raw[0]) !== 1) {
+        const code = Array.isArray(raw) ? String(raw[1] ?? "ERROR") : "INVALID_RESPONSE";
+        const detail = Array.isArray(raw) ? String(raw[2] ?? "") : String(raw);
+        throw new Error(
+          `adjustTeamBalanceDelta failed for team ${teamId}: ${code} (${detail})`,
+        );
+      }
     },
   };
 }
@@ -463,6 +559,7 @@ export class UsageStreamConsumer {
   private readonly batchSize: number;
   private readonly blockMs: number;
   private readonly claimIdleMs: number;
+  private readonly maxDeliveryAttempts: number;
   private readonly logger: PluginLogger;
   private running = false;
 
@@ -478,6 +575,8 @@ export class UsageStreamConsumer {
     this.batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
     this.blockMs = options.blockMs ?? DEFAULT_BLOCK_MS;
     this.claimIdleMs = options.claimIdleMs ?? DEFAULT_CLAIM_IDLE_MS;
+    this.maxDeliveryAttempts =
+      options.maxDeliveryAttempts ?? DEFAULT_MAX_DELIVERY_ATTEMPTS;
     this.logger = options.logger ?? createMaskedLogger();
   }
 
@@ -486,6 +585,37 @@ export class UsageStreamConsumer {
   }
 
   async processMessage(msg: StreamMessage): Promise<ProcessMessageOutcome> {
+    if (
+      msg.deliveryCount !== undefined &&
+      msg.deliveryCount >= this.maxDeliveryAttempts
+    ) {
+      const errMsg = `Max delivery attempts exceeded (${msg.deliveryCount} >= ${this.maxDeliveryAttempts}) for message ${msg.id}`;
+      this.logger.error(errMsg, {
+        stream_id: msg.id,
+        request_id: msg.fields.request_id ?? null,
+        delivery_count: msg.deliveryCount,
+      });
+      if (this.redis.sendToDlq) {
+        await this.redis.sendToDlq(this.dlqStream, {
+          ...msg.fields,
+          _dlq_origin_id: msg.id,
+          _dlq_reason: "MAX_DELIVERY_ATTEMPTS_EXCEEDED",
+          _dlq_delivery_count: String(msg.deliveryCount),
+        });
+      }
+      await this.redis.ack(this.stream, this.consumerGroup, msg.id);
+      return {
+        id: msg.id,
+        requestId: msg.fields.request_id ?? null,
+        status: "dlq",
+        actualCostMicro: 0n,
+        requestLogInserted: false,
+        ledgerPosted: false,
+        holdSettleCode: null,
+        error: errMsg,
+      };
+    }
+
     const parsed = UsageStreamEventSchema.safeParse(msg.fields);
     if (!parsed.success) {
       const errMsg = `Invalid usage event schema (${msg.id})`;
@@ -526,7 +656,8 @@ export class UsageStreamConsumer {
     const estimatedHoldMicro = parseMicroUsd(event.estimated_hold_micro);
     const createdAtMs = Number.parseInt(event.created_at_ms, 10);
 
-    let actualCostMicro = parseMicroUsd(event.actual_cost_micro);
+    const eventCostMicro = parseMicroUsd(event.actual_cost_micro);
+    let actualCostMicro = eventCostMicro;
     if (actualCostMicro < 0n) {
       const errMsg = `Negative actual_cost_micro for request ${event.request_id}`;
       this.logger.error(errMsg, { stream_id: msg.id });
@@ -603,6 +734,17 @@ export class UsageStreamConsumer {
         }
       }
 
+      if (
+        !dbResult.ledgerDuplicate &&
+        holdSettleCode === "HOLD_NOT_FOUND" &&
+        actualCostMicro !== eventCostMicro
+      ) {
+        await this.redis.adjustTeamBalanceDelta?.(
+          event.team_id,
+          eventCostMicro - actualCostMicro,
+        );
+      }
+
       if (!dbResult.ledgerDuplicate && dbResult.teamBalanceMicro !== null) {
         await this.redis.syncTeamBalance(
           event.team_id,
@@ -624,6 +766,31 @@ export class UsageStreamConsumer {
       };
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
+      if (isNonTransientPostgresError(err)) {
+        this.logger.error(
+          `[usage-consumer] Non-transient DB error processing ${msg.id}; routing to DLQ`,
+          { request_id: event.request_id, error },
+        );
+        if (this.redis.sendToDlq) {
+          await this.redis.sendToDlq(this.dlqStream, {
+            ...msg.fields,
+            _dlq_origin_id: msg.id,
+            _dlq_reason: "NON_TRANSIENT_DB_ERROR",
+            _dlq_error: error,
+          });
+        }
+        await this.redis.ack(this.stream, this.consumerGroup, msg.id);
+        return {
+          id: msg.id,
+          requestId: event.request_id,
+          status: "dlq",
+          actualCostMicro,
+          requestLogInserted: false,
+          ledgerPosted: false,
+          holdSettleCode: null,
+          error,
+        };
+      }
       this.logger.error(
         `[usage-consumer] Transient failure processing ${msg.id}; leaving pending for retry`,
         { request_id: event.request_id, error },

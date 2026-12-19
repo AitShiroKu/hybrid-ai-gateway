@@ -80,6 +80,7 @@ const DEFAULT_SUMMARIZER_TIMEOUT_MS = 15_000;
 const TRUNCATE_HEAD_CHARS = 180;
 const TRUNCATE_TAIL_CHARS = 80;
 const SUMMARY_PREFIX = "[Turn-Guard Context Summary]";
+const SYNTHETIC_ANTHROPIC_USER_TEXT = `${SUMMARY_PREFIX}\nContinuing conversation from compacted window.`;
 
 function isRecord(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -325,11 +326,19 @@ export function validateToolCallIntegrity(
     if (!messages) {
       return { valid: true, orphanedCalls, orphanedResults, errors };
     }
+    if (messages.length > 0 && messages[0]!.role !== "user") {
+      errors.push("anthropic_messages must start with role 'user'");
+    }
     let pending = new Set<string>();
 
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i]!;
       const role = msg.role;
+      if (i > 0 && role === messages[i - 1]!.role) {
+        errors.push(
+          `anthropic_messages adjacent messages at ${i - 1} and ${i} share role '${String(role)}'`,
+        );
+      }
       const toolResults =
         role === "user" ? extractAnthropicToolIds(msg, "tool_result") : [];
 
@@ -449,64 +458,80 @@ function parseOpenAiResponses(payload: JsonObject, preserveSystem: boolean): Par
   }
   const input = asObjectArray(payload.input) ?? [];
   const systemItems: JsonObject[] = [];
-  const units: AtomicUnit[] = [];
-
-  let i = 0;
-  while (i < input.length) {
-    const item = input[i]!;
+  const nonSystem: JsonObject[] = [];
+  for (const item of input) {
     if (
       preserveSystem &&
       (item.role === "system" || item.role === "developer")
     ) {
       systemItems.push(item);
-      i += 1;
+    } else {
+      nonSystem.push(item);
+    }
+  }
+
+  // Group Responses API items via connected [minIdx, maxIdx] call_id spans so
+  // interleaved reasoning items, parallel calls, and out-of-order outputs stay atomic.
+  const spans = new Map<string, { start: number; end: number }>();
+  for (let idx = 0; idx < nonSystem.length; idx++) {
+    const item = nonSystem[idx]!;
+    if (!isResponsesCallItem(item) && !isResponsesOutputItem(item)) {
       continue;
     }
-
-    if (isResponsesCallItem(item)) {
-      const items: JsonObject[] = [];
-      const pendingIds = new Set<string>();
-      let j = i;
-      // Collect parallel consecutive call items first.
-      while (j < input.length && isResponsesCallItem(input[j]!)) {
-        const callItem = input[j]!;
-        items.push(callItem);
-        const callId = getResponsesCallId(callItem);
-        if (callId) {
-          pendingIds.add(callId);
-        }
-        j += 1;
-      }
-      // Collect matching output items (allow consecutive outputs matching pendingIds).
-      while (j < input.length && pendingIds.size > 0) {
-        const nextItem = input[j]!;
-        if (isResponsesOutputItem(nextItem)) {
-          const callId = getResponsesCallId(nextItem);
-          if (callId && pendingIds.has(callId)) {
-            items.push(nextItem);
-            pendingIds.delete(callId);
-            j += 1;
-            continue;
-          }
-          // Unrelated output item stops greedy grouping.
-          break;
-        }
-        if (isResponsesCallItem(nextItem)) {
-          // Chained call inside the same pending window — only include if still waiting.
-          break;
-        }
-        break;
-      }
-      units.push({ items, hasToolInteraction: true });
-      i = j;
+    const callId = getResponsesCallId(item);
+    if (!callId) {
       continue;
     }
+    const existing = spans.get(callId);
+    if (existing) {
+      if (idx < existing.start) existing.start = idx;
+      if (idx > existing.end) existing.end = idx;
+    } else {
+      spans.set(callId, { start: idx, end: idx });
+    }
+  }
 
+  const sortedSpans = [...spans.values()].sort(
+    (a, b) => a.start - b.start || a.end - b.end,
+  );
+  const mergedSpans: Array<{ start: number; end: number }> = [];
+  for (const span of sortedSpans) {
+    const last = mergedSpans[mergedSpans.length - 1];
+    if (last && span.start <= last.end) {
+      if (span.end > last.end) {
+        last.end = span.end;
+      }
+    } else {
+      mergedSpans.push({ start: span.start, end: span.end });
+    }
+  }
+
+  const units: AtomicUnit[] = [];
+  let cursor = 0;
+  for (const span of mergedSpans) {
+    while (cursor < span.start) {
+      const single = nonSystem[cursor]!;
+      units.push({
+        items: [single],
+        hasToolInteraction:
+          isResponsesCallItem(single) || isResponsesOutputItem(single),
+      });
+      cursor += 1;
+    }
     units.push({
-      items: [item],
-      hasToolInteraction: isResponsesOutputItem(item),
+      items: nonSystem.slice(span.start, span.end + 1),
+      hasToolInteraction: true,
     });
-    i += 1;
+    cursor = span.end + 1;
+  }
+  while (cursor < nonSystem.length) {
+    const single = nonSystem[cursor]!;
+    units.push({
+      items: [single],
+      hasToolInteraction:
+        isResponsesCallItem(single) || isResponsesOutputItem(single),
+    });
+    cursor += 1;
   }
 
   return { systemItems, units, extraWrapper: {} };
@@ -560,6 +585,81 @@ function parseConversation(
     return parseOpenAiResponses(payload, preserveSystem);
   }
   return parseAnthropicMessages(payload);
+}
+
+function toAnthropicContentBlocks(content: unknown): JsonObject[] {
+  if (typeof content === "string") {
+    return [{ type: "text", text: content }];
+  }
+  if (Array.isArray(content)) {
+    return content.map((block) =>
+      typeof block === "string"
+        ? { type: "text", text: block }
+        : isRecord(block)
+          ? block
+          : { type: "text", text: JSON.stringify(block) },
+    );
+  }
+  if (content === undefined || content === null) {
+    return [];
+  }
+  return [{ type: "text", text: JSON.stringify(content) }];
+}
+
+function mergeAnthropicMessages(prev: JsonObject, next: JsonObject): JsonObject {
+  return {
+    ...prev,
+    content: [
+      ...toAnthropicContentBlocks(prev.content),
+      ...toAnthropicContentBlocks(next.content),
+    ],
+  };
+}
+
+function advancePastLeadingAssistant(
+  units: AtomicUnit[],
+  startIdx: number,
+): number {
+  let idx = startIdx;
+  while (idx < units.length && units[idx]!.items[0]?.role === "assistant") {
+    idx += 1;
+  }
+  return idx;
+}
+
+/**
+ * Ensures compacted anthropic_messages start with role 'user', strictly alternate
+ * user/assistant (merging adjacent same-role messages as content blocks), and keep
+ * tool_use/tool_result pairs intact and atomic.
+ */
+function normalizeAnthropicUnits(units: AtomicUnit[]): AtomicUnit[] {
+  const flat = flattenUnits(units);
+  if (flat.length === 0) {
+    return [];
+  }
+
+  const merged: JsonObject[] = [];
+  for (const msg of flat) {
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      (msg.role === "user" || msg.role === "assistant") &&
+      prev.role === msg.role
+    ) {
+      merged[merged.length - 1] = mergeAnthropicMessages(prev, msg);
+    } else {
+      merged.push(msg);
+    }
+  }
+
+  if (merged[0]!.role !== "user") {
+    merged.unshift({
+      role: "user",
+      content: [{ type: "text", text: SYNTHETIC_ANTHROPIC_USER_TEXT }],
+    });
+  }
+
+  return parseAnthropicMessages({ messages: merged }).units;
 }
 
 function flattenUnits(units: AtomicUnit[]): JsonObject[] {
@@ -878,7 +978,7 @@ export function createHttpSummarizer(config: {
   apiKey: string;
   timeoutMs?: number;
 }): SummarizerFn {
-  const cleanBase = config.baseUrl.replace(/\/+$/, "");
+  const cleanBase = config.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "");
   const timeoutMs = config.timeoutMs ?? DEFAULT_SUMMARIZER_TIMEOUT_MS;
 
   return async (input) => {
@@ -1012,7 +1112,9 @@ export async function compactConversation(
   const preserveSystem = policy.preserve_system_messages;
   const parsed = parseConversation(protocol, payload, preserveSystem);
 
-  const turnsBefore = parsed.units.length;
+  const atomicUnitCount = parsed.units.length;
+  const rawNonSystemCount = flattenUnits(parsed.units).length;
+  const turnsBefore = atomicUnitCount;
   const estimatedTokensBefore = estimateTokens(protocol, payload);
 
   const makeNoop = (anchorBoundary = 0): CompactEngineResult => ({
@@ -1038,7 +1140,8 @@ export async function compactConversation(
     return makeNoop(0);
   }
 
-  const exceedsTurns = turnsBefore > policy.max_turns;
+  const exceedsTurns =
+    atomicUnitCount > policy.max_turns || rawNonSystemCount > policy.max_turns;
   const exceedsTokens = estimatedTokensBefore > policy.max_input_tokens;
   if (!exceedsTurns && !exceedsTokens) {
     return makeNoop(0);
@@ -1054,9 +1157,62 @@ export async function compactConversation(
     options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS,
   );
 
-  let workingUnits = parsed.units;
+  const workingUnits = parsed.units;
   let anchorBoundary = 0;
   let compacted = false;
+
+  const finalizeUnits = (candidateUnits: AtomicUnit[]): AtomicUnit[] =>
+    protocol === "anthropic_messages"
+      ? normalizeAnthropicUnits(candidateUnits)
+      : candidateUnits;
+
+  const adjustAnthropicStart = (boundary: number): number => {
+    if (protocol !== "anthropic_messages") {
+      return boundary;
+    }
+    const advanced = advancePastLeadingAssistant(workingUnits, boundary);
+    return advanced < workingUnits.length ? advanced : boundary;
+  };
+
+  const buildHeadTailCandidate = (
+    headCount: number,
+    cut: number,
+    summaryText: string,
+  ): AtomicUnit[] => {
+    const head = workingUnits.slice(0, headCount);
+    const tail = workingUnits.slice(cut);
+    const summaryUnit: AtomicUnit = {
+      items: makeSummaryItems(
+        protocol,
+        summaryText,
+        head[head.length - 1],
+        tail[0],
+      ),
+      hasToolInteraction: false,
+    };
+    return finalizeUnits([...head, summaryUnit, ...tail]);
+  };
+
+  const tightenHeadTailBoundary = (
+    headCount: number,
+    initialBoundary: number,
+  ): number => {
+    let cut = initialBoundary;
+    while (cut < workingUnits.length - 1) {
+      if (cut > headCount) {
+        const candidateRaw = flattenUnits(
+          buildHeadTailCandidate(headCount, cut, SUMMARY_PREFIX),
+        ).length;
+        if (candidateRaw <= policy.max_turns) {
+          break;
+        }
+      } else if (rawNonSystemCount <= policy.max_turns) {
+        break;
+      }
+      cut += 1;
+    }
+    return cut;
+  };
 
   const ensureValid = (candidate: JsonObject) => {
     if (!policy.preserve_tool_pairs) {
@@ -1079,8 +1235,20 @@ export async function compactConversation(
       workingUnits.length,
       anchorStepTurns,
     );
+    anchorBoundary = adjustAnthropicStart(anchorBoundary);
+
+    while (
+      anchorBoundary < workingUnits.length - 1 &&
+      (anchorBoundary === 0
+        ? rawNonSystemCount > policy.max_turns
+        : flattenUnits(finalizeUnits(workingUnits.slice(anchorBoundary)))
+            .length > policy.max_turns)
+    ) {
+      anchorBoundary = adjustAnthropicStart(anchorBoundary + 1);
+    }
+
     if (anchorBoundary > 0) {
-      const kept = workingUnits.slice(anchorBoundary);
+      const kept = finalizeUnits(workingUnits.slice(anchorBoundary));
       const nextPayload = rebuildPayload(
         protocol,
         payload,
@@ -1125,11 +1293,12 @@ export async function compactConversation(
       warnings.push("No oversized tool outputs found in compactable window");
       return makeNoop(anchorBoundary);
     }
+    const finalizedPruned = finalizeUnits(workingUnits);
     const nextPayload = rebuildPayload(
       protocol,
       payload,
       parsed.systemItems,
-      workingUnits,
+      finalizedPruned,
     );
     ensureValid(nextPayload);
     return {
@@ -1139,7 +1308,7 @@ export async function compactConversation(
       strategy_used: toCanonicalStrategy(strategy),
       engine_strategy_used: "tool_output_pruning",
       turns_before: turnsBefore,
-      turns_after: workingUnits.length,
+      turns_after: finalizedPruned.length,
       estimated_tokens_before: estimatedTokensBefore,
       estimated_tokens_after: estimateTokens(protocol, nextPayload),
       anchor_boundary: anchorBoundary,
@@ -1149,30 +1318,26 @@ export async function compactConversation(
 
   if (strategy === "head_tail") {
     const headCount = Math.min(policy.keep_head_turns, workingUnits.length);
-    anchorBoundary = computeAnchorBoundary(
+    anchorBoundary = tightenHeadTailBoundary(
       headCount,
-      policy.keep_tail_turns,
-      workingUnits.length,
-      anchorStepTurns,
+      computeAnchorBoundary(
+        headCount,
+        policy.keep_tail_turns,
+        workingUnits.length,
+        anchorStepTurns,
+      ),
     );
     if (anchorBoundary <= headCount) {
       warnings.push("No middle turns eligible for head_tail compaction");
       return makeNoop(anchorBoundary);
     }
-    const head = workingUnits.slice(0, headCount);
     const middle = workingUnits.slice(headCount, anchorBoundary);
-    const tail = workingUnits.slice(anchorBoundary);
     const markerText = `${SUMMARY_PREFIX} Dropped ${middle.length} older atomic turns to stay within Turn-Guard budget.`;
-    const markerUnit: AtomicUnit = {
-      items: makeSummaryItems(
-        protocol,
-        markerText,
-        head[head.length - 1],
-        tail[0],
-      ),
-      hasToolInteraction: false,
-    };
-    const nextUnits = [...head, markerUnit, ...tail];
+    const nextUnits = buildHeadTailCandidate(
+      headCount,
+      anchorBoundary,
+      markerText,
+    );
     const nextPayload = rebuildPayload(
       protocol,
       payload,
@@ -1213,15 +1378,18 @@ export async function compactConversation(
     );
     if (prunedCount > 0) {
       compacted = true;
+      const finalizedPruned = finalizeUnits(workingUnits);
       const prunedPayload = rebuildPayload(
         protocol,
         payload,
         parsed.systemItems,
-        workingUnits,
+        finalizedPruned,
       );
       const tokensAfterPrune = estimateTokens(protocol, prunedPayload);
+      const rawAfterPrune = flattenUnits(finalizedPruned).length;
       if (
-        workingUnits.length <= policy.max_turns &&
+        finalizedPruned.length <= policy.max_turns &&
+        rawAfterPrune <= policy.max_turns &&
         tokensAfterPrune <= policy.max_input_tokens
       ) {
         ensureValid(prunedPayload);
@@ -1232,7 +1400,7 @@ export async function compactConversation(
           strategy_used: toCanonicalStrategy("tool_output_pruning"),
           engine_strategy_used: "hybrid",
           turns_before: turnsBefore,
-          turns_after: workingUnits.length,
+          turns_after: finalizedPruned.length,
           estimated_tokens_before: estimatedTokensBefore,
           estimated_tokens_after: tokensAfterPrune,
           anchor_boundary: anchorBoundary,
@@ -1244,19 +1412,23 @@ export async function compactConversation(
 
   // llm_summarization, summarize_stub, or hybrid escalation
   const headCount = Math.min(policy.keep_head_turns, workingUnits.length);
-  anchorBoundary = computeAnchorBoundary(
+  anchorBoundary = tightenHeadTailBoundary(
     headCount,
-    policy.keep_tail_turns,
-    workingUnits.length,
-    anchorStepTurns,
+    computeAnchorBoundary(
+      headCount,
+      policy.keep_tail_turns,
+      workingUnits.length,
+      anchorStepTurns,
+    ),
   );
   if (anchorBoundary <= headCount) {
     if (compacted) {
+      const finalizedPruned = finalizeUnits(workingUnits);
       const prunedPayload = rebuildPayload(
         protocol,
         payload,
         parsed.systemItems,
-        workingUnits,
+        finalizedPruned,
       );
       ensureValid(prunedPayload);
       return {
@@ -1266,7 +1438,7 @@ export async function compactConversation(
         strategy_used: toCanonicalStrategy(strategy),
         engine_strategy_used: strategy,
         turns_before: turnsBefore,
-        turns_after: workingUnits.length,
+        turns_after: finalizedPruned.length,
         estimated_tokens_before: estimatedTokensBefore,
         estimated_tokens_after: estimateTokens(protocol, prunedPayload),
         anchor_boundary: anchorBoundary,
@@ -1277,10 +1449,7 @@ export async function compactConversation(
     return makeNoop(anchorBoundary);
   }
 
-  const head = workingUnits.slice(0, headCount);
   const middle = workingUnits.slice(headCount, anchorBoundary);
-  const tail = workingUnits.slice(anchorBoundary);
-
   const summaryText = await resolveSummaryText(
     protocol,
     middle,
@@ -1288,16 +1457,11 @@ export async function compactConversation(
     strategy === "llm_summarization",
     warnings,
   );
-  const summaryUnit: AtomicUnit = {
-    items: makeSummaryItems(
-      protocol,
-      summaryText,
-      head[head.length - 1],
-      tail[0],
-    ),
-    hasToolInteraction: false,
-  };
-  const nextUnits = [...head, summaryUnit, ...tail];
+  const nextUnits = buildHeadTailCandidate(
+    headCount,
+    anchorBoundary,
+    summaryText,
+  );
   const nextPayload = rebuildPayload(
     protocol,
     payload,

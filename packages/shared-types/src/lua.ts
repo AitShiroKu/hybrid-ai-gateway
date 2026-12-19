@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 export type LuaScriptName =
   | "budget_hold"
   | "budget_settle"
-  | "budget_release_expired";
+  | "budget_release_expired"
+  | "budget_credit";
 
 const LUA_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../lua");
 const scriptCache = new Map<LuaScriptName, string>();
@@ -44,6 +45,15 @@ export type BudgetReleaseExpiredResult =
       code: "RELEASED";
       releasedMicro: bigint;
       newAvailableMicro: bigint;
+    }
+  | { ok: false; code: string; detail: string };
+
+export type BudgetCreditResult =
+  | {
+      ok: true;
+      code: "CREDITED" | "INITIALIZED" | "EXISTS";
+      availableMicro: bigint;
+      version: number;
     }
   | { ok: false; code: string; detail: string };
 
@@ -96,6 +106,27 @@ export function parseBudgetReleaseExpiredResult(
       code: "RELEASED",
       releasedMicro: BigInt(String(raw[2])),
       newAvailableMicro: BigInt(String(raw[3])),
+    };
+  }
+  return { ok: false, code, detail: String(raw[2]) };
+}
+
+export function parseBudgetCreditResult(raw: unknown): BudgetCreditResult {
+  if (!Array.isArray(raw) || raw.length < 3) {
+    return { ok: false, code: "INVALID_RESPONSE", detail: String(raw) };
+  }
+  const status = Number(raw[0]);
+  const code = String(raw[1]);
+  if (
+    status === 1 &&
+    raw.length >= 4 &&
+    (code === "CREDITED" || code === "INITIALIZED" || code === "EXISTS")
+  ) {
+    return {
+      ok: true,
+      code,
+      availableMicro: BigInt(String(raw[2])),
+      version: Number(raw[3]),
     };
   }
   return { ok: false, code, detail: String(raw[2]) };

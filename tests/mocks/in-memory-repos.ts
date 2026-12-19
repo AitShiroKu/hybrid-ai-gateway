@@ -118,6 +118,10 @@ export class InMemoryAuthRepo implements AuthRepository {
     return [...this.keys.values()].filter((k) => k.teamId === teamId);
   }
 
+  async listAllActiveKeys(): Promise<VirtualKeyRecord[]> {
+    return [...this.keys.values()].filter((k) => k.status === "active");
+  }
+
   async findKeyById(id: string): Promise<VirtualKeyRecord | null> {
     return this.keys.get(id) ?? null;
   }
@@ -476,6 +480,13 @@ export class InMemoryBillingRepo implements BillingRepository {
 
   async getTeamBalanceMicro(teamId: string): Promise<bigint> {
     return this.balances.get(teamId) ?? 0n;
+  }
+
+  async listAllTeamBalances(): Promise<Array<{ teamId: string; balanceMicro: bigint }>> {
+    return [...this.balances.entries()].map(([teamId, balanceMicro]) => ({
+      teamId,
+      balanceMicro,
+    }));
   }
 
   async listLedgerEntries(teamId: string, limit: number, offset: number) {

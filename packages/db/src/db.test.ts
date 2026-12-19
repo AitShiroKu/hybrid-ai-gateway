@@ -43,11 +43,20 @@ describe("AES-256-GCM secret crypto", () => {
     expect(() => decryptSecret(tampered, TEST_KEY)).toThrow();
     expect(() => decryptSecret("plaintext", TEST_KEY)).toThrow();
     expect(() => encryptSecret("x", "short")).toThrow();
+    expect(() =>
+      decryptSecret(`enc:v1:${"a".repeat(23)}:${"b".repeat(32)}`, TEST_KEY),
+    ).toThrow("Encrypted secret hex fields must have even length");
+    expect(() =>
+      decryptSecret(`enc:v1:${"a".repeat(24)}:${"b".repeat(33)}`, TEST_KEY),
+    ).toThrow("Encrypted secret hex fields must have even length");
   });
 
   test("maskSecret hides key material", () => {
     expect(maskSecret("")).toBe("");
-    expect(maskSecret("short")).toBe("****");
+    for (let len = 1; len <= 12; len += 1) {
+      expect(maskSecret("a".repeat(len))).toBe("****");
+    }
+    expect(maskSecret("1234567890123")).toBe("1234...0123");
     expect(maskSecret("sk-1234567890abcd")).toBe("sk-1...abcd");
   });
 });

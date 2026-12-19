@@ -479,4 +479,224 @@ describe("E2E 03 — Turn-Guard Compaction (Opt-Out, Opt-In, 3 Protocols, Auth, 
       await failingApp.stop();
     }
   });
+
+  test("50-tool-call chat (100 raw non-system, 50 atomic units) with max_turns=80 triggers live gateway-rust Turn-Guard and succeeds at mock-xingchi", async () => {
+    await configureVkeyPolicy({
+      enabled: true,
+      max_turns: 80,
+      max_input_tokens: 120_000,
+      strategy: "head_tail",
+      preserve_system_messages: true,
+      preserve_tool_pairs: true,
+      keep_head_turns: 2,
+      keep_tail_turns: 20,
+    });
+
+    const messages: Array<Record<string, unknown>> = [
+      { role: "system", content: "You execute sequential tool calls." },
+    ];
+    for (let i = 0; i < 50; i++) {
+      const callId = `call_seq_${i}`;
+      messages.push({
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: callId,
+            type: "function",
+            function: { name: "step_tool", arguments: JSON.stringify({ i }) },
+          },
+        ],
+      });
+      messages.push({
+        role: "tool",
+        tool_call_id: callId,
+        content: `result-${i}`,
+      });
+    }
+    // 1 system + 50 * 2 (100 raw non-system, 50 atomic units) = 101 total messages
+    expect(messages.length).toBe(101);
+    const nonSystemCount = messages.filter((m) => m.role !== "system").length;
+    expect(nonSystemCount).toBe(100);
+
+    const res = await fetch(`${gateway.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rawVkey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "gpt-4o-mini",
+        max_tokens: 64,
+        messages,
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(json.choices[0]?.message.content).toContain("xingchi accepted");
+
+    const forwarded = mockXingchi.requests[0]?.body as Record<string, unknown>;
+    const forwardedMsgs = forwarded.messages as Array<Record<string, unknown>>;
+    const forwardedNonSystem = forwardedMsgs.filter((m) => m.role !== "system");
+    expect(forwardedNonSystem.length).toBeLessThanOrEqual(80);
+    expect(forwardedMsgs.length).toBeLessThanOrEqual(85);
+
+    const integrity = validateToolCallIntegrity("openai_chat", forwarded);
+    expect(integrity.valid).toBe(true);
+    expect(integrity.orphanedCalls).toEqual([]);
+    expect(integrity.orphanedResults).toEqual([]);
+
+    await Bun.sleep(80);
+    const evts = mockRedis.getStreamEntries("gateway:usage:events");
+    const last = evts[evts.length - 1]!.fields;
+    expect(last.turn_guard_triggered).toBe("true");
+    expect(Number(last.turn_guard_turns_before)).toBe(50);
+    expect(Number(last.turn_guard_turns_after)).toBeLessThan(50);
+  });
+
+  test("Anthropic sliding_window cutting onto an assistant turn starts with role='user' and maintains strict alternation", async () => {
+    const messages: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 12; i++) {
+      messages.push({ role: "user", content: [{ type: "text", text: `User turn ${i}` }] });
+      const toolId = `toolu_sw_${i}`;
+      messages.push({
+        role: "assistant",
+        content: [{ type: "tool_use", id: toolId, name: "inspect", input: { i } }],
+      });
+      messages.push({
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: toolId, content: `obs-${i}` }],
+      });
+      messages.push({ role: "assistant", content: [{ type: "text", text: `Reply ${i}` }] });
+    }
+    // Insert a trailing cut scenario where tail begins on assistant(tool_use) + user(tool_result)
+    const res = await fetch(`${controlPlaneUrl}/internal/turn-guard/compact`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Internal-Token": TEST_INTERNAL_SECRET,
+      },
+      body: JSON.stringify({
+        protocol: "anthropic_messages",
+        policy: {
+          enabled: true,
+          max_turns: 10,
+          max_input_tokens: 120_000,
+          strategy: "sliding_window",
+          preserve_system_messages: true,
+          preserve_tool_pairs: true,
+          keep_head_turns: 0,
+          keep_tail_turns: 2,
+        },
+        payload: {
+          model: "claude-sonnet-4-20250514",
+          messages,
+        },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const out = (await res.json()) as {
+      compacted: boolean;
+      payload: { messages: Array<{ role: string }> };
+    };
+    expect(out.compacted).toBe(true);
+    expect(out.payload.messages.length).toBeGreaterThan(0);
+    expect(out.payload.messages[0]!.role).toBe("user");
+    for (let i = 1; i < out.payload.messages.length; i++) {
+      expect(out.payload.messages[i]!.role).not.toBe(out.payload.messages[i - 1]!.role);
+    }
+    const integrity = validateToolCallIntegrity("anthropic_messages", out.payload);
+    expect(integrity.valid).toBe(true);
+    expect(integrity.orphanedCalls).toEqual([]);
+    expect(integrity.orphanedResults).toEqual([]);
+  });
+
+  test("Responses API with interleaved reasoning keeps tool pairs and reasoning items intact", async () => {
+    const input: Array<Record<string, unknown>> = [
+      { role: "developer", content: "Follow tool rules." },
+    ];
+    for (let i = 0; i < 12; i++) {
+      const callId = `fc_reason_${i}`;
+      input.push({ role: "user", content: `Analyze step ${i}` });
+      input.push({
+        type: "function_call",
+        call_id: callId,
+        name: "query_state",
+        arguments: JSON.stringify({ step: i }),
+      });
+      input.push({
+        type: "reasoning",
+        id: `rs_${i}`,
+        summary: [{ type: "summary_text", text: `Interleaved thought ${i}` }],
+      });
+      input.push({
+        type: "function_call_output",
+        call_id: callId,
+        output: JSON.stringify({ value: i }),
+      });
+    }
+
+    const res = await fetch(`${controlPlaneUrl}/internal/turn-guard/compact`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Internal-Token": TEST_INTERNAL_SECRET,
+      },
+      body: JSON.stringify({
+        protocol: "openai_responses",
+        policy: {
+          enabled: true,
+          max_turns: 18,
+          max_input_tokens: 120_000,
+          strategy: "head_tail",
+          preserve_system_messages: true,
+          preserve_tool_pairs: true,
+          keep_head_turns: 1,
+          keep_tail_turns: 3,
+        },
+        payload: {
+          model: "gpt-4o-mini",
+          input,
+        },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const out = (await res.json()) as {
+      compacted: boolean;
+      payload: { input: Array<Record<string, unknown>> };
+    };
+    expect(out.compacted).toBe(true);
+
+    const integrity = validateToolCallIntegrity("openai_responses", out.payload);
+    expect(integrity.valid).toBe(true);
+    expect(integrity.orphanedCalls).toEqual([]);
+    expect(integrity.orphanedResults).toEqual([]);
+
+    // Every retained function_call must keep its interleaved reasoning item and matching output
+    const kept = out.payload.input;
+    const retainedCallIds = kept
+      .filter((item) => item.type === "function_call")
+      .map((item) => String(item.call_id));
+    expect(retainedCallIds.length).toBeGreaterThan(0);
+    for (const callId of retainedCallIds) {
+      const idx = callId.replace("fc_reason_", "");
+      const callPos = kept.findIndex(
+        (item) => item.type === "function_call" && item.call_id === callId,
+      );
+      const reasoningPos = kept.findIndex(
+        (item) => item.type === "reasoning" && item.id === `rs_${idx}`,
+      );
+      const outputPos = kept.findIndex(
+        (item) => item.type === "function_call_output" && item.call_id === callId,
+      );
+      expect(callPos).toBeGreaterThanOrEqual(0);
+      expect(reasoningPos).toBeGreaterThan(callPos);
+      expect(outputPos).toBeGreaterThan(reasoningPos);
+    }
+  });
 });

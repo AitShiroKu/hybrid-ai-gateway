@@ -75,7 +75,7 @@
 | `CONTROL_PLANE_URL` | `http://localhost:3001` | gateway-rust, web-dashboard |
 | `STRIPE_SECRET_KEY` | `sk_test_...` | control-plane |
 | `STRIPE_WEBHOOK_SECRET` | `whsec_...` | control-plane |
-| `PROMPTPAY_PROVIDER` | `mock` \| `slipok` \| `omise` | control-plane |
+| `PROMPTPAY_PROVIDER` | `mock` \| `slipok` \| `omise` \| `gbprime` | control-plane |
 | `PROMPTPAY_RECEIVER_ID` | Thai mobile / national ID / e-wallet ID | control-plane |
 | `PROMPTPAY_WEBHOOK_SECRET` | HMAC secret | control-plane |
 | `SLIPOK_API_KEY` | SlipOK API key | control-plane |
@@ -88,16 +88,18 @@
 
 | Key Pattern | Type | Value Schema | TTL |
 |---|---|---|---|
-| `gw:vkey:{sha256_hash}` | String (JSON) | `{ id, team_id, status: "active"\|"disabled"\|"revoked", spend_cap_micro: number\|null, allowed_models: string[], rpm_limit: number, tpm_limit: number, pool_override_id: string\|null, guardrail_config: GuardrailConfig, turn_guard_override: TurnGuardPolicy\|null, expires_at_ms: number\|null }` | `86400s` (refreshed on write) |
+| `gw:vkey:{sha256_hash}` | String (JSON) | `{ id, team_id, status: "active"\|"disabled"\|"revoked", spend_cap_micro: number\|null, allowed_models: string[], rpm_limit: number, tpm_limit: number, pool_override_id: string\|null, guardrail_config: GuardrailConfig, turn_guard_override: TurnGuardPolicy\|null, expires_at_ms: number\|null }` | Persistent (deleted only on revoke/delete; hydrated on Control Plane startup) |
 | `gw:bal:{team_id}` | Hash | `available_micro` (int string), `reserved_micro` (int string), `version` (int string) | Persistent |
 | `gw:key_spend:{virtual_key_id}` | Hash | `spent_micro` (int string), `reserved_micro` (int string) | Persistent |
-| `gw:hold:{hold_id}` | Hash | `team_id`, `virtual_key_id`, `amount_micro` (int string), `created_at_ms` (int string) | `300s` |
+| `gw:hold:{hold_id}` | Hash | `team_id`, `virtual_key_id`, `amount_micro` (int string), `created_at_ms` (int string), `expires_at_ms` (int string) | `2 * hold_ttl_seconds` (safety TTL) |
+| `gw:holds:expiring` | Sorted Set | member = `hold_id`, score = `expires_at_ms` | Persistent |
 | `gw:rl:rpm:{virtual_key_id}:{minute_bucket}` | String (int) | Request count in minute bucket `floor(now_ms / 60000)` | `120s` |
 | `gw:rl:tpm:{virtual_key_id}:{minute_bucket}` | String (int) | Estimated token count in minute bucket `floor(now_ms / 60000)` | `120s` |
 | `gw:pools:snapshot` | String (JSON) | `{ version: number, generated_at_ms: number, pools: PoolSnapshot[] }` | Persistent (overwritten atomically) |
 | `gw:account:avail:{upstream_account_id}` | String (JSON) | `{ status: "active"\|"cooldown"\|"low_balance"\|"disabled", reason: string\|null, balance_micro: number\|null, circuit_open_until_ms: number\|null }` | Persistent |
 | `gw:sticky:{session_hash}` | String | `upstream_account_id` | Pool `sticky_ttl_seconds` (default `3600s`) |
 
+> **Note on `gw:config:version`**: `String (int)`, shared monotonic invalidation counter incremented via `INCR`.
 > **Note on `spend_cap_micro`**: `null` or `0` means **unlimited** (no per-key spend cap; team balance still applies).
 > **Note on JSON integers**: In Redis JSON blobs (`gw:vkey:*`, `gw:pools:snapshot`, `gw:account:avail:*`), monetary fields fit safely inside IEEE-754 safe integer range (`<= 2^53 - 1`, ~`$9 billion` in micro_usd), serialized as exact integer tokens (never decimals). In TS/DB code, ALWAYS convert to/from `bigint`. In Redis Hashes and Streams, values are always decimal integer strings.
 
@@ -205,28 +207,36 @@ Rust Data Plane subscribes on startup and reloads its in-memory `DashMap` / snap
 
 ## 6. Redis Lua Script Contracts
 
-Source files: `packages/shared-types/lua/budget_hold.lua` and `packages/shared-types/lua/budget_settle.lua`.
-Loaded via `loadLuaScript("budget_hold" | "budget_settle")` from `@gateway/shared-types`.
+Source files: `packages/shared-types/lua/budget_hold.lua`, `packages/shared-types/lua/budget_settle.lua`, `packages/shared-types/lua/budget_release_expired.lua`, and `packages/shared-types/lua/budget_credit.lua`.
+Loaded via `loadLuaScript("budget_hold" | "budget_settle" | "budget_release_expired" | "budget_credit")` from `@gateway/shared-types`.
+
+All four scripts enforce strict 53-bit safe integer guards (`<= 9007199254740991`, non-NaN, finite via `math.huge` checks, exact integer string regexes) and format integer strings via `string.format("%.0f", n)` to avoid scientific notation.
 
 ### `budget_hold.lua`
 
-- **KEYS (6):**
+- **KEYS (7):**
   1. `gw:vkey:{sha256_hash}`
   2. `gw:bal:{team_id}`
   3. `gw:key_spend:{virtual_key_id}`
   4. `gw:hold:{hold_id}`
   5. `gw:rl:rpm:{virtual_key_id}:{minute_bucket}`
   6. `gw:rl:tpm:{virtual_key_id}:{minute_bucket}`
-- **ARGV (8):**
+  7. `gw:holds:expiring`
+- **ARGV (9):**
   1. `model_requested` (string)
-  2. `hold_amount_micro` (non-negative integer string)
-  3. `estimated_tokens` (non-negative integer string)
-  4. `now_ms` (integer epoch ms string)
-  5. `hold_ttl_seconds` (positive integer string, default `300`)
+  2. `hold_amount_micro` (non-negative safe 53-bit integer string)
+  3. `estimated_tokens` (non-negative safe 53-bit integer string)
+  4. `now_ms` (non-negative safe 53-bit epoch ms integer string)
+  5. `hold_ttl_seconds` (positive safe 53-bit integer string, default `300`)
   6. `team_id` (must match `vkey.team_id`)
   7. `virtual_key_id` (must match `vkey.id`)
-  8. `rl_ttl_seconds` (positive integer string, default `120`)
-- **Atomicity Guarantee:** All validation checks execute **before** any mutation (`INCR`, `INCRBY`, `HINCRBY`, `HSET`). No RPM/TPM rollback leaks are possible on failure.
+  8. `rl_ttl_seconds` (positive safe 53-bit integer string, default `120`)
+  9. `hold_id` (optional fallback: strips `"gw:hold:"` prefix from `KEYS[4]`)
+- **Atomicity & Hold Leak Protection:**
+  - All validation checks (including `53-bit` safe int bounds for `hold_ttl * 2`, `hold_ttl * 1000`, and `now_ms + hold_ttl_ms <= 9007199254740991`) execute **before** any mutation (`INCR`, `INCRBY`, `HINCRBY`, `HSET`, `ZADD`). No RPM/TPM rollback leaks are possible on failure.
+  - Stores `expires_at_ms = now_ms + (hold_ttl_seconds * 1000)` in `gw:hold:{hold_id}`.
+  - Sets Redis safety TTL on `gw:hold:{hold_id}` to `2 * hold_ttl_seconds`.
+  - Runs `ZADD gw:holds:expiring <expires_at_ms> <hold_id>` so abandoned holds can be reclaimed atomically via `budget_release_expired.lua`.
 - **Return Tuple:**
   - Success: `{ 1, "OK", "<remaining_available_micro_str>" }`
   - Failure: `{ 0, "<ERROR_CODE>", "<detail_str>" }`
@@ -236,16 +246,18 @@ Loaded via `loadLuaScript("budget_hold" | "budget_settle")` from `@gateway/share
 
 ### `budget_settle.lua`
 
-- **KEYS (3):**
+- **KEYS (4):**
   1. `gw:hold:{hold_id}`
   2. `gw:bal:{team_id}`
   3. `gw:key_spend:{virtual_key_id}`
-- **ARGV (3):**
-  1. `actual_cost_micro` (non-negative integer string)
+  4. `gw:holds:expiring`
+- **ARGV (4):**
+  1. `actual_cost_micro` (non-negative safe 53-bit integer string)
   2. `team_id` (must match hold's `team_id`)
   3. `virtual_key_id` (must match hold's `virtual_key_id`)
+  4. `hold_id` (optional fallback: strips `"gw:hold:"` prefix from `KEYS[1]`)
 - **Atomicity & Overshoot Behavior:**
-  - Verifies hold existence and ownership, then **`DEL`s `gw:hold:{hold_id}` first** to make double-settlement impossible.
+  - Verifies hold existence, ownership, and safe 53-bit integer `actual_cost_micro` / stored `amount_micro`, then atomically **`DEL`s `gw:hold:{hold_id}` and `ZREM`s `hold_id` from `gw:holds:expiring` first** to prevent double-settlement and duplicate expiry refunds.
   - `delta = held - actual_cost_micro`.
   - Team `reserved_micro` is decremented by `held` and **clamped to `>= 0`** (protects against key eviction/reset).
   - Team `available_micro` is adjusted by signed `delta` (**NOT clamped to 0** on overshoot so real provider overdraft debt is preserved and future `budget_hold.lua` calls immediately return `INSUFFICIENT_BALANCE` until topped up).
@@ -254,6 +266,40 @@ Loaded via `loadLuaScript("budget_hold" | "budget_settle")` from `@gateway/share
 - **Return Tuple:**
   - Success: `{ 1, "OK", "<new_available_micro_str>", "<delta_micro_str>", "<overshoot_micro_str>" }`
   - Failure: `{ 0, "<ERROR_CODE>", "<detail_str>" }` (`HOLD_NOT_FOUND`, `HOLD_MISMATCH`, `INVALID_ARGUMENT`).
+
+### `budget_release_expired.lua`
+
+- **KEYS (4):**
+  1. `gw:holds:expiring`
+  2. `gw:hold:{hold_id}`
+  3. `gw:bal:{team_id}`
+  4. `gw:key_spend:{virtual_key_id}`
+- **ARGV (4):**
+  1. `hold_id`
+  2. `now_ms` (non-negative safe 53-bit epoch ms integer string)
+  3. `team_id` (optional if hold hash already absent)
+  4. `virtual_key_id` (optional if hold hash already absent)
+- **Atomicity Behavior:**
+  - Checks sorted-set score and hash `expires_at_ms` against `now_ms`; cleans stale sorted-set member if `gw:hold:{hold_id}` is already missing.
+  - Validates ownership and safe 53-bit integer `amount_micro`, then **`DEL`s `gw:hold:{hold_id}` and `ZREM`s `hold_id` from `gw:holds:expiring` first** before refunding `available_micro`, decrementing clamped team/key `reserved_micro`, and incrementing team balance `version`.
+- **Return Tuple:**
+  - Success: `{ 1, "RELEASED", "<released_micro_str>", "<new_available_micro_str>" }`
+  - Failure: `{ 0, "<ERROR_CODE>", "<detail_str>" }` (`NOT_EXPIRED`, `HOLD_NOT_FOUND`, `HOLD_MISMATCH`, `INVALID_ARGUMENT`).
+
+### `budget_credit.lua`
+
+- **KEYS (1):**
+  1. `gw:bal:{team_id}`
+- **ARGV (2):**
+  1. `delta_micro` (non-negative safe 53-bit integer string)
+  2. `ledger_balance_micro` (signed safe 53-bit integer string, used only when initializing a missing hash or unset `available_micro`)
+- **Atomicity Behavior:**
+  - Validates `delta_micro` (`^%d+$`, `0 <= n <= 9007199254740991`) and `ledger_balance_micro` (`^-?%d+$`, `-9007199254740991 <= n <= 9007199254740991`), rejecting `inf`, `+inf`, `nan`, scientific notation, floats, and out-of-range values with `INVALID_ARGUMENT`.
+  - If `gw:bal:{team_id}` exists and `available_micro` is set: validates stored `available_micro` as a signed safe int; returns `{ 1, "EXISTS", ... }` as an idempotent no-op when `delta_micro == 0`; rejects with `OVERFLOW` if `cur_avail > 9007199254740991 - delta`; otherwise atomically `HINCRBY`s `available_micro` and `version`.
+  - Otherwise initializes `available_micro = ledger_balance_micro`, `reserved_micro = "0"`, `version = "1"`.
+- **Return Tuple:**
+  - Success: `{ 1, "CREDITED" | "INITIALIZED" | "EXISTS", "<available_micro_str>", "<version_str>" }`
+  - Failure: `{ 0, "<ERROR_CODE>", "<detail_str>" }` (`INVALID_ARGUMENT`, `OVERFLOW`).
 
 ---
 

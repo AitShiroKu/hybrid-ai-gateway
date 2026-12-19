@@ -1213,4 +1213,207 @@ describe("PromptPay webhook, slip verification & reconciliation", () => {
       }),
     ).rejects.toThrow(/qrcode/);
   });
+
+  it("credits all 4 top-up paths via creditTeamBalance with deltaMicro and ledgerBalanceMicro", async () => {
+    const fixedNow = 1_766_130_000_000;
+    const repo = new InMemoryBillingRepo();
+    const redis = createMockRedis();
+    const creditCalls: Array<{
+      teamId: string;
+      deltaMicro: bigint;
+      ledgerBalanceMicro: bigint;
+    }> = [];
+    const redisSync = new RedisSyncService(
+      redis.store,
+      TEST_CONFIG.secretEncryptionKey,
+    );
+    redisSync.creditTeamBalance = async (
+      teamId,
+      deltaMicro,
+      ledgerBalanceMicro,
+    ) => {
+      creditCalls.push({ teamId, deltaMicro, ledgerBalanceMicro });
+      // Simulate live in-flight hold (reserved=400, available=600) updated by delta only
+      const key = `gw:bal:${teamId}`;
+      const cur = redis.hashes.get(key) ?? {
+        available_micro: "600",
+        reserved_micro: "400",
+        version: "1",
+      };
+      redis.hashes.set(key, {
+        available_micro: (BigInt(cur.available_micro ?? "0") + deltaMicro).toString(),
+        reserved_micro: cur.reserved_micro ?? "0",
+        version: String(Number(cur.version ?? "0") + 1),
+      });
+    };
+
+    const provider: PaymentProvider = {
+      name: "test-delta-slip",
+      async createPromptPayQr({ orderId, amountSatang, expiresAt }) {
+        return {
+          qrPayload: buildPromptPayPayload("0812345678", amountSatang),
+          qrSvgDataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
+          providerSessionId: `sess_${orderId}`,
+          expiresAt,
+        };
+      },
+      async verifySlip({ slipReference, expectedAmountSatang }) {
+        return {
+          verified: true,
+          slipReference,
+          amountSatang: expectedAmountSatang,
+          receiverId: "0812345678",
+          transferredAt: new Date(fixedNow + 1000),
+          reason: null,
+        };
+      },
+    };
+
+    const app = createBillingRoutes({
+      repo,
+      redisSync,
+      config: TEST_CONFIG,
+      promptPayProvider: provider,
+      nowMs: () => fixedNow,
+    });
+    const teamId = crypto.randomUUID();
+    redis.hashes.set(`gw:bal:${teamId}`, {
+      available_micro: "600",
+      reserved_micro: "400",
+      version: "1",
+    });
+    const adminToken = await signAuthJwt(
+      { sub: "u1", email: "a@t.io", name: "A", teamId, role: "admin" },
+      TEST_CONFIG.jwtSecret,
+    );
+
+    // 1. Stripe webhook
+    const sOrder = await repo.createOrder({
+      teamId,
+      userId: "u1",
+      provider: "stripe",
+      amountMicro: 500n,
+      fiatCurrency: "USD",
+      fiatAmountMinor: 100n,
+      fxRateMicroPerThb: null,
+      idempotencyKey: "delta-stripe-1",
+    });
+    const sBody = JSON.stringify({
+      id: "evt_delta_1",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          metadata: { order_id: sOrder.id },
+          payment_status: "paid",
+          amount_total: 100,
+          currency: "usd",
+        },
+      },
+    });
+    const sRes = await app.handle(
+      new Request("http://localhost/api/billing/webhooks/stripe", {
+        method: "POST",
+        headers: {
+          "stripe-signature": signStripe(
+            sBody,
+            TEST_CONFIG.stripeWebhookSecret,
+            Math.floor(fixedNow / 1000),
+          ),
+          "content-type": "application/json",
+        },
+        body: sBody,
+      }),
+    );
+    expect(sRes.status).toBe(200);
+
+    // 2. PromptPay webhook
+    const pOrder = await repo.createOrder({
+      teamId,
+      userId: "u1",
+      provider: "promptpay",
+      amountMicro: 200n,
+      fiatCurrency: "THB",
+      fiatAmountMinor: 100n,
+      fxRateMicroPerThb: 20_000n,
+      idempotencyKey: "delta-pp-1",
+    });
+    const pBody = JSON.stringify({
+      event_id: "pp_delta_evt_1",
+      order_id: pOrder.id,
+      status: "paid",
+      amount_satang: 100,
+    });
+    const pRes = await app.handle(
+      new Request("http://localhost/api/billing/webhooks/promptpay", {
+        method: "POST",
+        headers: {
+          "x-promptpay-signature": signPromptPay(
+            pBody,
+            TEST_CONFIG.promptPayWebhookSecret,
+          ),
+          "content-type": "application/json",
+        },
+        body: pBody,
+      }),
+    );
+    expect(pRes.status).toBe(200);
+
+    // 3. PromptPay verify-slip
+    const vOrder = await repo.createOrder({
+      teamId,
+      userId: "u1",
+      provider: "promptpay",
+      amountMicro: 300n,
+      fiatCurrency: "THB",
+      fiatAmountMinor: 100n,
+      fxRateMicroPerThb: 30_000n,
+      idempotencyKey: "delta-pp-2",
+      expiresAt: new Date(fixedNow + 60_000),
+    });
+    vOrder.createdAt = new Date(fixedNow);
+    const vRes = await app.handle(
+      new Request(`http://localhost/api/billing/topup/promptpay/${vOrder.id}/verify-slip`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ slip_reference: "SLIP-DELTA-1" }),
+      }),
+    );
+    expect(vRes.status).toBe(200);
+
+    // 4. reconcilePendingPromptPayOrders
+    await repo.createOrder({
+      teamId,
+      userId: "u1",
+      provider: "promptpay",
+      amountMicro: 400n,
+      fiatCurrency: "THB",
+      fiatAmountMinor: 100n,
+      fxRateMicroPerThb: 40_000n,
+      idempotencyKey: "delta-pp-3",
+      expiresAt: new Date(fixedNow + 60_000),
+    });
+    const rec = await reconcilePendingPromptPayOrders({
+      repo,
+      redisSync,
+      nowMs: fixedNow,
+      confirmPaid: async () => ({ paid: true, providerEventId: "rec-delta-1" }),
+    });
+    expect(rec.creditedCount).toBe(1);
+
+    expect(creditCalls).toEqual([
+      { teamId, deltaMicro: 500n, ledgerBalanceMicro: 500n },
+      { teamId, deltaMicro: 200n, ledgerBalanceMicro: 700n },
+      { teamId, deltaMicro: 300n, ledgerBalanceMicro: 1000n },
+      { teamId, deltaMicro: 400n, ledgerBalanceMicro: 1400n },
+    ]);
+    // Active in-flight hold reserved_micro=400 stayed untouched; available=600 + 500 + 200 + 300 + 400 = 2000
+    expect(redis.hashes.get(`gw:bal:${teamId}`)).toEqual({
+      available_micro: "2000",
+      reserved_micro: "400",
+      version: "5",
+    });
+  });
 });

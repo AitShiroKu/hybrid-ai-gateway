@@ -1,13 +1,27 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import Redis from "ioredis";
-import { loadLuaScript, RedisKeys } from "@gateway/shared-types";
+import { encryptSecret } from "@gateway/db";
+import { loadLuaScript, REDIS_CHANNELS, RedisKeys } from "@gateway/shared-types";
+import { hydrateRedisCacheOnStartup } from "../../apps/control-plane/src/index";
+import { IoRedisStore, RedisSyncService } from "../../apps/control-plane/src/lib/redis-sync";
 import {
   createRedisExpiredHoldClient,
   ExpiredHoldReconciler,
 } from "../../apps/workers/src/hold-reconciler";
+import {
+  createRedisUsageStreamClient,
+  UsageStreamConsumer,
+  type UsageBillingRepository,
+} from "../../apps/workers/src/usage-consumer";
 import { startGatewayProcess, type GatewayProcessHandle } from "../mocks/gateway-process";
-import { TEST_INTERNAL_SECRET } from "../mocks/in-memory-repos";
+import {
+  InMemoryAuthRepo,
+  InMemoryBillingRepo,
+  InMemoryPoolsRepo,
+  TEST_ENC_KEY,
+  TEST_INTERNAL_SECRET,
+} from "../mocks/in-memory-repos";
 import { MockOpenAiServer } from "../mocks/mock-openai";
 import { MockRedisServer } from "../mocks/mock-redis";
 
@@ -823,5 +837,360 @@ describe("E2E 01 — Zero-Overdraft Concurrency (Lua + Live gateway-rust)", () =
     );
     const events = mockRedis.getStreamEntries("gateway:usage:events");
     expect(events.length).toBe(20);
+  });
+
+  test("budget_credit.lua atomic top-up preserves active hold and delayed UsageStreamConsumer never clamps away the top-up", async () => {
+    const nowMs = Date.now();
+    const bucket = Math.floor(nowMs / 60_000);
+    const holdId = "hold-inflight-topup-01";
+    const initialAvail = 1_000_000n;
+    const holdAmount = 400_000n;
+    const topupDelta = 500_000n;
+
+    mockRedis.setString(
+      RedisKeys.vkey(keyHash),
+      JSON.stringify({
+        id: vkeyId,
+        team_id: teamId,
+        status: "active",
+        spend_cap_micro: null,
+        allowed_models: ["gpt-4o-mini"],
+        rpm_limit: 500,
+        tpm_limit: 1_000_000,
+        pool_override_id: poolId,
+        guardrail_config: { enabled: false },
+        turn_guard_override: null,
+        expires_at_ms: null,
+      }),
+    );
+    mockRedis.setHash(RedisKeys.teamBalance(teamId), {
+      available_micro: initialAvail.toString(),
+      reserved_micro: "0",
+      version: "1",
+    });
+
+    const holdSha = (await redisClient.script("LOAD", HOLD_LUA)) as string;
+    const settleSha = (await redisClient.script("LOAD", SETTLE_LUA)) as string;
+    const holdRes = (await redisClient.evalsha(
+      holdSha,
+      7,
+      RedisKeys.vkey(keyHash),
+      RedisKeys.teamBalance(teamId),
+      RedisKeys.keySpend(vkeyId),
+      RedisKeys.hold(holdId),
+      RedisKeys.rateLimitRpm(vkeyId, bucket),
+      RedisKeys.rateLimitTpm(vkeyId, bucket),
+      RedisKeys.holdsExpiring(),
+      "gpt-4o-mini",
+      holdAmount.toString(),
+      "100",
+      String(nowMs),
+      "300",
+      teamId,
+      vkeyId,
+      "120",
+      holdId,
+    )) as [number, string, string];
+    expect(holdRes).toEqual([1, "OK", "600000"]);
+
+    const redisSync = new RedisSyncService(new IoRedisStore(mockRedis.url), TEST_ENC_KEY);
+    try {
+      await redisSync.creditTeamBalance(teamId, topupDelta, initialAvail + topupDelta);
+
+      const duringHold = mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId));
+      expect(duringHold.available_micro).toBe("1100000");
+      expect(duringHold.reserved_micro).toBe("400000");
+      expect(
+        mockRedis.published.some(
+          (p) =>
+            p.channel === REDIS_CHANNELS.CONFIG_INVALIDATE &&
+            (JSON.parse(p.message) as { event?: string; entity_id?: string }).event ===
+              "balance_updated" &&
+            (JSON.parse(p.message) as { entity_id?: string }).entity_id === teamId,
+        ),
+      ).toBe(true);
+
+      // Settle the in-flight hold for 100_000n -> available becomes 1_400_000n, reserved 0
+      const settleRes = (await redisClient.evalsha(
+        settleSha,
+        4,
+        RedisKeys.hold(holdId),
+        RedisKeys.teamBalance(teamId),
+        RedisKeys.keySpend(vkeyId),
+        RedisKeys.holdsExpiring(),
+        "100000",
+        teamId,
+        vkeyId,
+        holdId,
+      )) as [number, string, string, string, string];
+      expect(settleRes).toEqual([1, "OK", "1400000", "300000", "0"]);
+
+      // Delayed UsageStreamConsumer with stale pre-top-up DB balance (900_000n) must NOT clamp down
+      const usageRepo: UsageBillingRepository = {
+        async recordUsageAndBill() {
+          return {
+            requestLogInserted: true,
+            ledgerDuplicate: false,
+            journalId: crypto.randomUUID(),
+            teamBalanceMicro: 900_000n,
+          };
+        },
+      };
+      const consumer = new UsageStreamConsumer({
+        redis: createRedisUsageStreamClient(redisClient),
+        repo: usageRepo,
+      });
+
+      const baseFields = {
+        request_id: crypto.randomUUID(),
+        hold_id: holdId,
+        team_id: teamId,
+        virtual_key_id: vkeyId,
+        pool_id: poolId,
+        upstream_account_id: acctId,
+        client_protocol: "openai_chat",
+        upstream_protocol: "openai_chat",
+        model_requested: "gpt-4o-mini",
+        model_served: "gpt-4o-mini",
+        status_code: "200",
+        input_tokens: "100",
+        cached_tokens: "0",
+        output_tokens: "0",
+        estimated_hold_micro: holdAmount.toString(),
+        actual_cost_micro: "100000",
+        latency_ms: "25",
+        ttft_ms: "",
+        turn_guard_triggered: "false",
+        turn_guard_turns_before: "1",
+        turn_guard_turns_after: "1",
+        guardrail_action: "none",
+        error_code: "",
+        created_at_ms: String(nowMs),
+      };
+
+      const out1 = await consumer.processMessage({ id: "1-0", fields: baseFields });
+      expect(out1.status).toBe("processed");
+      expect(out1.holdSettleCode).toBe("HOLD_NOT_FOUND");
+      const afterDelayed1 = mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId));
+      expect(afterDelayed1.available_micro).toBe("1400000");
+      expect(afterDelayed1.reserved_micro).toBe("0");
+
+      // Pricing recompute delta (event=100_000n, recomputed=150_000n -> delta=-50_000n)
+      // adjusts strictly by -50_000n and still does NOT clamp down to stale DB balance (850_000n)
+      const deltaRepo: UsageBillingRepository = {
+        async recordUsageAndBill() {
+          return {
+            requestLogInserted: true,
+            ledgerDuplicate: false,
+            journalId: crypto.randomUUID(),
+            teamBalanceMicro: 850_000n,
+          };
+        },
+        async getPricingForModel() {
+          return {
+            input: 1_500_000n,
+            cachedInput: 500_000n,
+            output: 2_000_000n,
+          };
+        },
+      };
+      const deltaConsumer = new UsageStreamConsumer({
+        redis: createRedisUsageStreamClient(redisClient),
+        repo: deltaRepo,
+      });
+      const out2 = await deltaConsumer.processMessage({
+        id: "2-0",
+        fields: {
+          ...baseFields,
+          request_id: crypto.randomUUID(),
+          hold_id: "hold-already-settled-delta",
+          input_tokens: "100000",
+        },
+      });
+      expect(out2.status).toBe("processed");
+      expect(out2.holdSettleCode).toBe("HOLD_NOT_FOUND");
+      expect(out2.actualCostMicro).toBe(150_000n);
+      const afterDelayed2 = mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamId));
+      expect(afterDelayed2.available_micro).toBe("1350000");
+      expect(afterDelayed2.reserved_micro).toBe("0");
+    } finally {
+      await redisSync.quit();
+    }
+  });
+
+  test("active virtual keys persist with TTL=-1, hydrateRedisCacheOnStartup preserves live balances, and disabled proxy forces account disabled with proxy_url=null", async () => {
+    const authRepo = new InMemoryAuthRepo();
+    const poolsRepo = new InMemoryPoolsRepo();
+    const billingRepo = new InMemoryBillingRepo();
+    const redisSync = new RedisSyncService(new IoRedisStore(mockRedis.url), TEST_ENC_KEY);
+
+    try {
+      const teamA = "11111111-1111-4111-8111-1111111111aa";
+      const teamB = "11111111-1111-4111-8111-1111111111bb";
+      const activeHash = sha256Hex("gw_live_persistent_active_key");
+      const revokedHash = sha256Hex("gw_live_revoked_key_should_skip");
+
+      await authRepo.createKey({
+        teamId: teamA,
+        createdBy: crypto.randomUUID(),
+        name: "persistent-active",
+        keyPrefix: "gw_live_pers",
+        keyHash: activeHash,
+        spendCapMicro: null,
+        allowedModels: ["gpt-4o-mini"],
+        rpmLimit: 120,
+        tpmLimit: 100_000,
+        poolOverrideId: null,
+        guardrailConfig: {
+          enabled: false,
+          block_prompt_injection: false,
+          redact_pii: false,
+          blocked_patterns: [],
+        },
+        turnGuardOverride: null,
+        expiresAt: null,
+      });
+      const revokedKey = await authRepo.createKey({
+        teamId: teamA,
+        createdBy: crypto.randomUUID(),
+        name: "revoked-skip",
+        keyPrefix: "gw_live_revo",
+        keyHash: revokedHash,
+        spendCapMicro: null,
+        allowedModels: ["gpt-4o-mini"],
+        rpmLimit: 120,
+        tpmLimit: 100_000,
+        poolOverrideId: null,
+        guardrailConfig: {
+          enabled: false,
+          block_prompt_injection: false,
+          redact_pii: false,
+          blocked_patterns: [],
+        },
+        turnGuardOverride: null,
+        expiresAt: null,
+      });
+      await authRepo.revokeKey(revokedKey.id, teamA);
+
+      const disabledProxy = await poolsRepo.createProxy({
+        name: "disabled-proxy",
+        protocol: "http",
+        host: "127.0.0.1",
+        port: 8899,
+        username: "px",
+        passwordEncrypted: encryptSecret("pw", TEST_ENC_KEY),
+        region: "us",
+        status: "disabled",
+      });
+      const pool = await poolsRepo.createPool({
+        name: "hydration-pool",
+        description: null,
+        routingStrategy: "priority_failover",
+        stickyTtlSeconds: 3600,
+        turnGuardPolicyId: null,
+        status: "active",
+      });
+      const proxiedAcct = await poolsRepo.createAccount({
+        poolId: pool.id,
+        name: "acct-disabled-proxy",
+        providerType: "openai",
+        protocol: "openai_chat",
+        baseUrl: "http://127.0.0.1:9001",
+        apiKeyEncrypted: encryptSecret("sk-disabled-proxy", TEST_ENC_KEY),
+        proxyId: disabledProxy.id,
+        supportedModels: ["gpt-4o-mini"],
+        modelAliases: {},
+        pricingPer1mMicro: {},
+        extraHeaders: {},
+        pluginConfig: {},
+        weight: 100,
+        priority: 100,
+        status: "active",
+        lowBalanceThresholdMicro: null,
+      });
+      const healthyAcct = await poolsRepo.createAccount({
+        poolId: pool.id,
+        name: "acct-healthy",
+        providerType: "openai",
+        protocol: "openai_chat",
+        baseUrl: "http://127.0.0.1:9002",
+        apiKeyEncrypted: encryptSecret("sk-healthy", TEST_ENC_KEY),
+        proxyId: null,
+        supportedModels: ["gpt-4o-mini"],
+        modelAliases: {},
+        pricingPer1mMicro: {},
+        extraHeaders: {},
+        pluginConfig: {},
+        weight: 100,
+        priority: 50,
+        status: "active",
+        lowBalanceThresholdMicro: null,
+      });
+
+      billingRepo.balances.set(teamA, 2_500_000n);
+      billingRepo.balances.set(teamB, 500_000n);
+      // Pre-seed teamB live balance (with in-flight hold) that must NOT be overwritten
+      mockRedis.setHash(RedisKeys.teamBalance(teamB), {
+        available_micro: "750000",
+        reserved_micro: "120000",
+        version: "9",
+      });
+
+      const summary = await hydrateRedisCacheOnStartup({
+        authRepo,
+        poolsRepo,
+        billingRepo,
+        redisSync,
+      });
+      expect(summary).toEqual({
+        vkeysHydrated: 1,
+        poolsCount: 1,
+        accountsCount: 2,
+        balancesChecked: 2,
+      });
+
+      // Active virtual key persisted with NO TTL (TTL === -1); revoked key skipped
+      expect(mockRedis.getStringSnapshot(RedisKeys.vkey(activeHash))).not.toBeNull();
+      expect(await redisClient.ttl(RedisKeys.vkey(activeHash))).toBe(-1);
+      expect(mockRedis.getStringSnapshot(RedisKeys.vkey(revokedHash))).toBeNull();
+
+      // Missing teamA balance initialized; live teamB balance preserved untouched
+      expect(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamA))).toEqual({
+        available_micro: "2500000",
+        reserved_micro: "0",
+        version: "1",
+      });
+      expect(mockRedis.getHashSnapshot(RedisKeys.teamBalance(teamB))).toEqual({
+        available_micro: "750000",
+        reserved_micro: "120000",
+        version: "9",
+      });
+
+      // Disabled assigned proxy forces account disabled with proxy_url: null
+      const snapRaw = mockRedis.getStringSnapshot(RedisKeys.poolsSnapshot());
+      expect(snapRaw).not.toBeNull();
+      const snap = JSON.parse(snapRaw!) as {
+        pools: Array<{
+          accounts: Array<{ id: string; status: string; proxy_url: string | null }>;
+        }>;
+      };
+      const accounts = snap.pools[0]!.accounts;
+      const snapDisabled = accounts.find((a) => a.id === proxiedAcct.id)!;
+      const snapHealthy = accounts.find((a) => a.id === healthyAcct.id)!;
+      expect(snapDisabled.status).toBe("disabled");
+      expect(snapDisabled.proxy_url).toBeNull();
+      expect(snapHealthy.status).toBe("active");
+      expect(snapHealthy.proxy_url).toBeNull();
+
+      // Exactly 1 full_reload event published
+      const reloads = mockRedis.published.filter(
+        (p) =>
+          p.channel === REDIS_CHANNELS.CONFIG_INVALIDATE &&
+          (JSON.parse(p.message) as { event?: string }).event === "full_reload",
+      );
+      expect(reloads.length).toBe(1);
+    } finally {
+      await redisSync.quit();
+    }
   });
 });

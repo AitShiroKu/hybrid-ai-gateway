@@ -23,6 +23,7 @@ use crate::error::GatewayError;
 use crate::guardrails::{evaluate_guardrails, redact_for_log};
 use crate::pool::{
     compute_session_hash, is_account_available, pricing_for_account_model, CandidateRoute,
+    HalfOpenProbeGuard,
 };
 use crate::proxy_clients::validate_upstream_url;
 use crate::state::AppState;
@@ -505,17 +506,37 @@ async fn handle_inference(
         }
     };
 
+    let anthropic_beta = if client_protocol == Protocol::AnthropicMessages {
+        headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     let payload = tg_outcome.payload;
     let max_attempts = state.config.max_failover_attempts.min(candidates.len());
     let mut last_error: Option<GatewayError> = None;
 
     for cand in candidates.iter().take(max_attempts) {
+        let Some(mut probe_guard) = state
+            .router
+            .circuit_breaker
+            .try_acquire_half_open_probe(&cand.account.id, now_epoch_ms())
+        else {
+            continue;
+        };
+
         match try_dispatch_candidate(
             &state,
             client_protocol,
             &payload,
             cand,
             stream_requested,
+            anthropic_beta,
+            vkey.guardrail_config.max_output_tokens,
         )
         .await
         {
@@ -543,7 +564,9 @@ async fn handle_inference(
                         client_protocol,
                         cand.clone(),
                         receipt,
+                        probe_guard,
                         pricing,
+                        est_input_tokens.min(i64::MAX as u64) as i64,
                         vkey.team_id,
                         vkey.id,
                         pool.id,
@@ -560,6 +583,7 @@ async fn handle_inference(
                     let resp_bytes = match upstream_resp.bytes().await {
                         Ok(b) => b,
                         Err(e) => {
+                            probe_guard.disarm();
                             state
                                 .router
                                 .circuit_breaker
@@ -573,15 +597,46 @@ async fn handle_inference(
                         }
                     };
                     let latency_ms = started.elapsed().as_millis() as u64;
-                    state
-                        .router
-                        .circuit_breaker
-                        .record_success(&cand.account.id, latency_ms);
 
                     let upstream_json: Value = match serde_json::from_slice(&resp_bytes) {
                         Ok(v) => v,
                         Err(e) => {
+                            probe_guard.disarm();
+                            state
+                                .router
+                                .circuit_breaker
+                                .record_failure(&cand.account.id, now_epoch_ms());
                             let _ = hold_guard.settle(0).await;
+                            emit_event(
+                                state.telemetry.as_ref(),
+                                UsageStreamEvent {
+                                    request_id,
+                                    hold_id,
+                                    team_id: vkey.team_id,
+                                    virtual_key_id: vkey.id,
+                                    pool_id: pool.id,
+                                    upstream_account_id: cand.account.id.clone(),
+                                    client_protocol,
+                                    upstream_protocol: cand.account.protocol,
+                                    model_requested,
+                                    model_served: String::new(),
+                                    status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                                    input_tokens: 0,
+                                    cached_tokens: 0,
+                                    output_tokens: 0,
+                                    estimated_hold_micro: hold_amount_micro,
+                                    actual_cost_micro: 0,
+                                    latency_ms,
+                                    ttft_ms: None,
+                                    turn_guard_triggered: tg_outcome.triggered,
+                                    turn_guard_turns_before: tg_outcome.turns_before,
+                                    turn_guard_turns_after: tg_outcome.turns_after,
+                                    guardrail_action,
+                                    error_code: "INVALID_UPSTREAM_JSON".to_string(),
+                                    created_at_ms,
+                                },
+                            )
+                            .await;
                             return GatewayError::bad_gateway(
                                 "INVALID_UPSTREAM_JSON",
                                 format!("upstream returned non-JSON response: {e}"),
@@ -589,6 +644,12 @@ async fn handle_inference(
                             .into_protocol_response(client_protocol);
                         }
                     };
+
+                    probe_guard.disarm();
+                    state
+                        .router
+                        .circuit_breaker
+                        .record_success(&cand.account.id, latency_ms);
 
                     let extracted = extract_usage_from_json(cand.account.protocol, &upstream_json);
                     let actual_cost_micro = calculate_usage_cost_micro(
@@ -612,7 +673,41 @@ async fn handle_inference(
                         &upstream_json,
                     ) {
                         Ok(v) => v,
-                        Err(err) => return err.into_protocol_response(client_protocol),
+                        Err(err) => {
+                            emit_event(
+                                state.telemetry.as_ref(),
+                                UsageStreamEvent {
+                                    request_id,
+                                    hold_id,
+                                    team_id: vkey.team_id,
+                                    virtual_key_id: vkey.id,
+                                    pool_id: pool.id,
+                                    upstream_account_id: cand.account.id.clone(),
+                                    client_protocol,
+                                    upstream_protocol: cand.account.protocol,
+                                    model_requested,
+                                    model_served: extracted
+                                        .model_served
+                                        .unwrap_or_else(|| cand.upstream_model.clone()),
+                                    status_code: err.status().as_u16(),
+                                    input_tokens: extracted.input_tokens,
+                                    cached_tokens: extracted.cached_tokens,
+                                    output_tokens: extracted.output_tokens,
+                                    estimated_hold_micro: hold_amount_micro,
+                                    actual_cost_micro,
+                                    latency_ms,
+                                    ttft_ms: None,
+                                    turn_guard_triggered: tg_outcome.triggered,
+                                    turn_guard_turns_before: tg_outcome.turns_before,
+                                    turn_guard_turns_after: tg_outcome.turns_after,
+                                    guardrail_action,
+                                    error_code: err.code().to_string(),
+                                    created_at_ms,
+                                },
+                            )
+                            .await;
+                            return err.into_protocol_response(client_protocol);
+                        }
                     };
 
                     emit_event(
@@ -658,6 +753,7 @@ async fn handle_inference(
                     error = %redact_for_log(&err.to_string()),
                     "upstream failed with retryable error; failing over"
                 );
+                probe_guard.disarm();
                 state
                     .router
                     .circuit_breaker
@@ -753,6 +849,8 @@ async fn try_dispatch_candidate(
     payload: &Value,
     cand: &CandidateRoute,
     stream_requested: bool,
+    anthropic_beta: Option<&str>,
+    max_output_tokens_cap: Option<u64>,
 ) -> DispatchResult {
     let base_url = match validate_upstream_url(
         &cand.account.base_url,
@@ -782,18 +880,42 @@ async fn try_dispatch_candidate(
         }
     };
 
-    if stream_requested && cand.account.protocol == Protocol::OpenaiChat {
+    if let Some(cap) = max_output_tokens_cap {
         if let Some(obj) = upstream_body.as_object_mut() {
-            obj.entry("stream_options".to_string())
-                .or_insert_with(|| json!({ "include_usage": true }));
+            for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+                if let Some(cur) = obj.get(field).and_then(|v| v.as_u64()) {
+                    if cur > cap {
+                        obj.insert(field.to_string(), json!(cap));
+                    }
+                }
+            }
         }
     }
 
-    let endpoint = format!(
-        "{}{}",
-        base_url.as_str().trim_end_matches('/'),
-        cand.account.protocol.upstream_path()
-    );
+    if stream_requested && cand.account.protocol == Protocol::OpenaiChat {
+        if let Some(obj) = upstream_body.as_object_mut() {
+            match obj.get_mut("stream_options") {
+                Some(Value::Object(opts)) => {
+                    opts.insert("include_usage".to_string(), json!(true));
+                }
+                _ => {
+                    obj.insert(
+                        "stream_options".to_string(),
+                        json!({ "include_usage": true }),
+                    );
+                }
+            }
+        }
+    }
+
+    let base_trimmed = base_url.as_str().trim_end_matches('/');
+    let raw_path = cand.account.protocol.upstream_path();
+    let path = if base_trimmed.ends_with("/v1") && raw_path.starts_with("/v1/") {
+        &raw_path[3..]
+    } else {
+        raw_path
+    };
+    let endpoint = format!("{base_trimmed}{path}");
 
     let mut req = client.post(&endpoint).json(&upstream_body);
     match cand.account.protocol {
@@ -801,6 +923,9 @@ async fn try_dispatch_candidate(
             req = req
                 .header("x-api-key", &cand.account.api_key)
                 .header("anthropic-version", "2023-06-01");
+            if let Some(beta) = anthropic_beta {
+                req = req.header("anthropic-beta", beta);
+            }
         }
         Protocol::OpenaiChat | Protocol::OpenaiResponses => {
             req = req.bearer_auth(&cand.account.api_key);
@@ -812,15 +937,25 @@ async fn try_dispatch_candidate(
             let status = resp.status();
             if status.is_success() {
                 DispatchResult::Success(resp)
-            } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            } else if matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::UNAUTHORIZED
+                    | StatusCode::PAYMENT_REQUIRED
+                    | StatusCode::FORBIDDEN
+            ) || status.is_server_error()
+            {
                 let text = resp.text().await.unwrap_or_default();
+                let code = match status {
+                    StatusCode::TOO_MANY_REQUESTS => "UPSTREAM_RATE_LIMITED",
+                    StatusCode::UNAUTHORIZED => "UPSTREAM_UNAUTHORIZED",
+                    StatusCode::PAYMENT_REQUIRED => "UPSTREAM_PAYMENT_REQUIRED",
+                    StatusCode::FORBIDDEN => "UPSTREAM_FORBIDDEN",
+                    _ => "UPSTREAM_SERVER_ERROR",
+                };
                 DispatchResult::RetryableError(GatewayError::Upstream {
                     status,
-                    code: if status == StatusCode::TOO_MANY_REQUESTS {
-                        "UPSTREAM_RATE_LIMITED".to_string()
-                    } else {
-                        "UPSTREAM_SERVER_ERROR".to_string()
-                    },
+                    code: code.to_string(),
                     message: redact_for_log(&text),
                 })
             } else {
@@ -849,6 +984,7 @@ struct StreamSettlementMeta {
     telemetry: Arc<dyn UsageSink>,
     receipt: HoldReceipt,
     pricing: ModelPricingMicro,
+    estimated_input_tokens: i64,
     team_id: String,
     virtual_key_id: String,
     pool_id: String,
@@ -865,28 +1001,38 @@ struct StreamSettlementMeta {
     created_at_ms: i64,
 }
 
-/// Ensures budget holds are settled and telemetry emitted even if the client disconnects
-/// mid-stream and drops the Axum response body before EOF.
+/// Ensures budget holds are settled, half-open probes released, and telemetry emitted
+/// even if the client disconnects mid-stream and drops the Axum response body before EOF.
 struct StreamFinalizeGuard {
     meta: Option<StreamSettlementMeta>,
+    probe_guard: Option<HalfOpenProbeGuard>,
     last_input_tokens: i64,
     last_cached_tokens: i64,
     last_output_tokens: i64,
+    emitted_output_bytes: usize,
     last_model_served: Option<String>,
     last_ttft_ms: Option<u64>,
     last_error_code: String,
 }
 
 impl StreamFinalizeGuard {
-    fn new(meta: StreamSettlementMeta) -> Self {
+    fn new(meta: StreamSettlementMeta, probe_guard: HalfOpenProbeGuard) -> Self {
         Self {
             meta: Some(meta),
+            probe_guard: Some(probe_guard),
             last_input_tokens: 0,
             last_cached_tokens: 0,
             last_output_tokens: 0,
+            emitted_output_bytes: 0,
             last_model_served: None,
             last_ttft_ms: None,
             last_error_code: String::new(),
+        }
+    }
+
+    fn disarm_probe(&mut self) {
+        if let Some(ref mut pg) = self.probe_guard {
+            pg.disarm();
         }
     }
 
@@ -909,10 +1055,17 @@ impl StreamFinalizeGuard {
 
 impl Drop for StreamFinalizeGuard {
     fn drop(&mut self) {
+        // Release any still-armed half-open probe synchronously on drop.
+        self.probe_guard.take();
         if let Some(meta) = self.meta.take() {
-            let input = self.last_input_tokens;
+            let input = self.last_input_tokens.max(meta.estimated_input_tokens);
+            let est_output = if self.emitted_output_bytes > 0 {
+                estimate_input_tokens_from_bytes(self.emitted_output_bytes) as i64
+            } else {
+                0
+            };
+            let output = self.last_output_tokens.max(est_output);
             let cached = self.last_cached_tokens;
-            let output = self.last_output_tokens;
             let model_served = self.last_model_served.take();
             let ttft_ms = self.last_ttft_ms;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1004,7 +1157,9 @@ fn build_streaming_response(
     client_protocol: Protocol,
     cand: CandidateRoute,
     receipt: HoldReceipt,
+    probe_guard: HalfOpenProbeGuard,
     pricing: ModelPricingMicro,
+    estimated_input_tokens: i64,
     team_id: String,
     virtual_key_id: String,
     pool_id: String,
@@ -1021,27 +1176,31 @@ fn build_streaming_response(
     let account_id = cand.account.id.clone();
     let fallback_model_served = cand.upstream_model.clone();
 
-    let guard = StreamFinalizeGuard::new(StreamSettlementMeta {
-        request_id,
-        budget: Arc::clone(&state.budget),
-        telemetry: Arc::clone(&state.telemetry),
-        receipt,
-        pricing,
-        team_id,
-        virtual_key_id,
-        pool_id,
-        upstream_account_id: account_id.clone(),
-        client_protocol,
-        upstream_protocol,
-        model_requested,
-        fallback_model_served,
-        guardrail_action,
-        turn_guard_triggered,
-        turn_guard_turns_before,
-        turn_guard_turns_after,
-        started,
-        created_at_ms,
-    });
+    let guard = StreamFinalizeGuard::new(
+        StreamSettlementMeta {
+            request_id,
+            budget: Arc::clone(&state.budget),
+            telemetry: Arc::clone(&state.telemetry),
+            receipt,
+            pricing,
+            estimated_input_tokens,
+            team_id,
+            virtual_key_id,
+            pool_id,
+            upstream_account_id: account_id.clone(),
+            client_protocol,
+            upstream_protocol,
+            model_requested,
+            fallback_model_served,
+            guardrail_action,
+            turn_guard_triggered,
+            turn_guard_turns_before,
+            turn_guard_turns_after,
+            started,
+            created_at_ms,
+        },
+        probe_guard,
+    );
 
     let router = Arc::clone(&state.router);
     let mut byte_stream = upstream_resp.bytes_stream();
@@ -1069,6 +1228,7 @@ fn build_streaming_response(
 
                     let out = translator.feed_chunk(&chunk);
                     if !out.is_empty() {
+                        guard.emitted_output_bytes = guard.emitted_output_bytes.saturating_add(out.len());
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
                     }
                 }
@@ -1087,6 +1247,7 @@ fn build_streaming_response(
 
         let tail = translator.finish();
         if !tail.is_empty() {
+            guard.emitted_output_bytes = guard.emitted_output_bytes.saturating_add(tail.len());
             yield Ok::<Bytes, std::io::Error>(Bytes::from(tail));
         }
 
@@ -1099,6 +1260,7 @@ fn build_streaming_response(
         }
 
         let latency_ms = started.elapsed().as_millis() as u64;
+        guard.disarm_probe();
         if stream_err {
             router.circuit_breaker.record_failure(&account_id, now_epoch_ms());
             guard.finalize_now(StatusCode::BAD_GATEWAY.as_u16()).await;

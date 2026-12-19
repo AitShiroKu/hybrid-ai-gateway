@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 use redis::AsyncCommands;
@@ -130,10 +130,31 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+pub struct HalfOpenProbeGuard {
+    entries: Arc<DashMap<String, CircuitEntry>>,
+    account_id: Option<String>,
+}
+
+impl HalfOpenProbeGuard {
+    pub fn disarm(&mut self) {
+        let _ = self.account_id.take();
+    }
+}
+
+impl Drop for HalfOpenProbeGuard {
+    fn drop(&mut self) {
+        if let Some(account_id) = self.account_id.take() {
+            if let Some(mut entry) = self.entries.get_mut(&account_id) {
+                entry.half_open_in_flight = false;
+            }
+        }
+    }
+}
+
 pub struct CircuitBreaker {
     failure_threshold: u32,
     cooldown_ms: i64,
-    entries: DashMap<String, CircuitEntry>,
+    entries: Arc<DashMap<String, CircuitEntry>>,
 }
 
 impl CircuitBreaker {
@@ -141,7 +162,7 @@ impl CircuitBreaker {
         Self {
             failure_threshold: failure_threshold.max(1),
             cooldown_ms: cooldown_ms.max(1_000),
-            entries: DashMap::new(),
+            entries: Arc::new(DashMap::new()),
         }
     }
 
@@ -161,21 +182,47 @@ impl CircuitBreaker {
     }
 
     pub fn is_allowable(&self, account_id: &str, now_ms: i64) -> bool {
-        let Some(mut entry) = self.entries.get_mut(account_id) else {
+        let Some(entry) = self.entries.get(account_id) else {
             return true;
         };
         if let Some(until) = entry.open_until_ms {
             if now_ms < until {
                 return false;
             }
-            // Cooldown elapsed: allow a single half-open health probe
-            if entry.half_open_in_flight {
-                return false;
-            }
-            entry.half_open_in_flight = true;
-            return true;
+            // Cooldown elapsed: read-only check whether a half-open probe is already in flight
+            return !entry.half_open_in_flight;
         }
         true
+    }
+
+    pub fn try_acquire_half_open_probe(
+        &self,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Option<HalfOpenProbeGuard> {
+        let Some(mut entry) = self.entries.get_mut(account_id) else {
+            return Some(HalfOpenProbeGuard {
+                entries: Arc::clone(&self.entries),
+                account_id: None,
+            });
+        };
+        if let Some(until) = entry.open_until_ms {
+            if now_ms < until {
+                return None;
+            }
+            if entry.half_open_in_flight {
+                return None;
+            }
+            entry.half_open_in_flight = true;
+            return Some(HalfOpenProbeGuard {
+                entries: Arc::clone(&self.entries),
+                account_id: Some(account_id.to_string()),
+            });
+        }
+        Some(HalfOpenProbeGuard {
+            entries: Arc::clone(&self.entries),
+            account_id: None,
+        })
     }
 
     pub fn avg_latency_ms(&self, account_id: &str) -> u64 {
@@ -286,7 +333,7 @@ pub fn is_account_available(
         avail_override.and_then(|a| a.balance_micro).or(account.balance_micro),
         account.low_balance_threshold_micro,
     ) {
-        if threshold > 0 && bal <= threshold {
+        if threshold > 0 && bal < threshold {
             return false;
         }
     }
@@ -328,6 +375,8 @@ impl PoolRouter {
         snapshot: &'a PoolsSnapshot,
         vkey: &VirtualKeyCache,
         model_requested: &str,
+        cache: &ConfigCache,
+        now_ms: i64,
     ) -> Option<&'a PoolSnapshotEntry> {
         if let Some(override_id) = vkey.pool_override_id.as_deref() {
             return snapshot.pools.iter().find(|p| p.id == override_id);
@@ -336,9 +385,22 @@ impl PoolRouter {
             .pools
             .iter()
             .find(|p| {
-                p.accounts
-                    .iter()
-                    .any(|a| resolve_model_for_account(a, model_requested).is_some())
+                p.accounts.iter().any(|a| {
+                    resolve_model_for_account(a, model_requested).is_some()
+                        && is_account_available(
+                            a,
+                            cache.get_account_availability_cached(&a.id).as_ref(),
+                            &self.circuit_breaker,
+                            now_ms,
+                        )
+                })
+            })
+            .or_else(|| {
+                snapshot.pools.iter().find(|p| {
+                    p.accounts
+                        .iter()
+                        .any(|a| resolve_model_for_account(a, model_requested).is_some())
+                })
             })
             .or_else(|| snapshot.pools.first())
     }
@@ -359,7 +421,7 @@ impl PoolRouter {
     ) -> Result<(PoolSnapshotEntry, Vec<CandidateRoute>), GatewayError> {
         let snapshot = cache.get_pools_snapshot().await;
         let pool = self
-            .select_pool(&snapshot, vkey, model_requested)
+            .select_pool(&snapshot, vkey, model_requested, cache, now_ms)
             .cloned()
             .ok_or_else(|| {
                 GatewayError::service_unavailable(

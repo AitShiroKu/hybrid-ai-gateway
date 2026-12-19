@@ -57,6 +57,9 @@ export function decryptSecret(encrypted: string, hexKey: string): string {
   if (!/^[0-9a-fA-F]+$/.test(nonceHex) || !/^[0-9a-fA-F]+$/.test(payloadHex)) {
     throw new Error("Encrypted secret contains non-hex characters");
   }
+  if (nonceHex.length % 2 !== 0 || payloadHex.length % 2 !== 0) {
+    throw new Error("Encrypted secret hex fields must have even length");
+  }
   const nonce = Buffer.from(nonceHex, "hex");
   const payload = Buffer.from(payloadHex, "hex");
   if (nonce.length !== NONCE_BYTES) {
@@ -84,7 +87,7 @@ export function maskSecret(secret: string): string {
   if (secret.length === 0) {
     return "";
   }
-  if (secret.length <= 8) {
+  if (secret.length <= 12) {
     return "****";
   }
   return `${secret.slice(0, 4)}...${secret.slice(-4)}`;

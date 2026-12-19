@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BUDGET_CREDIT_ERROR_CODES,
   BUDGET_HOLD_ERROR_CODES,
   BUDGET_RELEASE_EXPIRED_ERROR_CODES,
   ConfigInvalidateEventSchema,
@@ -17,6 +18,7 @@ import {
   formatMicroUsd,
   loadLuaScript,
   minuteBucketFromMs,
+  parseBudgetCreditResult,
   parseBudgetHoldResult,
   parseBudgetReleaseExpiredResult,
   parseBudgetSettleResult,
@@ -307,11 +309,71 @@ describe("Lua script loader & result parsers", () => {
     });
   });
 
-  test("all three Lua scripts enforce 53-bit safe integer and non-finite guards", () => {
+  test("budget_credit.lua loads, guards safe integers, and parses results", () => {
+    const src = loadLuaScript("budget_credit");
+    for (const code of BUDGET_CREDIT_ERROR_CODES) {
+      expect(src).toContain(code);
+    }
+    expect(src).toContain("CREDITED");
+    expect(src).toContain("INITIALIZED");
+    expect(src).toContain("EXISTS");
+    expect(src).toContain("9007199254740991");
+    expect(src).toContain("math.huge");
+    expect(src).toContain("^%d+$");
+    expect(src).toContain("^-?%d+$");
+    expect(parseBudgetCreditResult([1, "CREDITED", "15000", "3"])).toEqual({
+      ok: true,
+      code: "CREDITED",
+      availableMicro: 15_000n,
+      version: 3,
+    });
+    expect(parseBudgetCreditResult([1, "INITIALIZED", "-500", "1"])).toEqual({
+      ok: true,
+      code: "INITIALIZED",
+      availableMicro: -500n,
+      version: 1,
+    });
+    expect(parseBudgetCreditResult([1, "EXISTS", "10000", "2"])).toEqual({
+      ok: true,
+      code: "EXISTS",
+      availableMicro: 10_000n,
+      version: 2,
+    });
+    expect(
+      parseBudgetCreditResult([
+        0,
+        "OVERFLOW",
+        "available_micro would exceed safe 53-bit int",
+      ]),
+    ).toEqual({
+      ok: false,
+      code: "OVERFLOW",
+      detail: "available_micro would exceed safe 53-bit int",
+    });
+    expect(
+      parseBudgetCreditResult([
+        0,
+        "INVALID_ARGUMENT",
+        "delta_micro must be non-negative safe integer",
+      ]),
+    ).toEqual({
+      ok: false,
+      code: "INVALID_ARGUMENT",
+      detail: "delta_micro must be non-negative safe integer",
+    });
+    expect(parseBudgetCreditResult("unexpected")).toEqual({
+      ok: false,
+      code: "INVALID_RESPONSE",
+      detail: "unexpected",
+    });
+  });
+
+  test("all four Lua scripts enforce 53-bit safe integer and non-finite guards", () => {
     for (const name of [
       "budget_hold",
       "budget_settle",
       "budget_release_expired",
+      "budget_credit",
     ] as const) {
       const src = loadLuaScript(name);
       expect(src).toContain("9007199254740991");

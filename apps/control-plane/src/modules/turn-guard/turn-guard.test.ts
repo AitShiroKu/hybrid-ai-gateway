@@ -7,6 +7,7 @@ import {
 import {
   compactConversation,
   computeAnchorBoundary,
+  createHttpSummarizer,
   validateToolCallIntegrity,
   type SummarizerFn,
 } from "./engine";
@@ -358,9 +359,11 @@ describe("Turn-Guard compaction engine", () => {
     const p12 = makeOpenAiChatConversation(10); // 12 atomic units
     const p13 = makeOpenAiChatConversation(11); // 13 atomic units
 
+    // Raw non-system counts for p10..p13 are 26..35 (> 22); at anchor boundary 5,
+    // head (1) + summary (1) + tail (13/16/19) fits within 22 without tightening.
     const policy: TurnGuardPolicy = {
       ...basePolicy,
-      max_turns: 6,
+      max_turns: 22,
       strategy: "summarize_stub",
       keep_head_turns: 1,
       keep_tail_turns: 4,
@@ -416,6 +419,388 @@ describe("Turn-Guard compaction engine", () => {
         ],
       }).valid,
     ).toBe(false);
+  });
+
+  test("validateToolCallIntegrity catches anthropic leading assistant and adjacent duplicate roles", () => {
+    const leadingAssistant = validateToolCallIntegrity("anthropic_messages", {
+      messages: [
+        { role: "assistant", content: [{ type: "text", text: "hi" }] },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+    });
+    expect(leadingAssistant.valid).toBe(false);
+    expect(leadingAssistant.errors).toContain(
+      "anthropic_messages must start with role 'user'",
+    );
+
+    const dupUser = validateToolCallIntegrity("anthropic_messages", {
+      messages: [
+        { role: "user", content: "first" },
+        { role: "user", content: "second" },
+      ],
+    });
+    expect(dupUser.valid).toBe(false);
+    expect(dupUser.errors.some((e) => e.includes("user") && e.includes("0") && e.includes("1"))).toBe(true);
+
+    const dupAssistant = validateToolCallIntegrity("anthropic_messages", {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "a1" },
+        { role: "assistant", content: "a2" },
+      ],
+    });
+    expect(dupAssistant.valid).toBe(false);
+    expect(dupAssistant.errors.some((e) => e.includes("assistant") && e.includes("1") && e.includes("2"))).toBe(true);
+  });
+
+  test("anthropic sliding_window enforces leading user and strict alternation across assistant and tool-pair cuts", async () => {
+    const assertAnthropicValid = (payload: Record<string, unknown>) => {
+      const msgs = payload.messages as Array<{ role: string; content: unknown }>;
+      expect(msgs.length).toBeGreaterThan(0);
+      expect(msgs[0]?.role).toBe("user");
+      for (let i = 1; i < msgs.length; i++) {
+        expect(msgs[i]?.role).not.toBe(msgs[i - 1]?.role);
+      }
+      expect(validateToolCallIntegrity("anthropic_messages", payload)).toEqual({
+        valid: true,
+        orphanedCalls: [],
+        orphanedResults: [],
+        errors: [],
+      });
+    };
+
+    // Case 1: cut lands on [assistant(tool_use), user(tool_result)] with a trailing user turn following
+    const withFollowingUser = {
+      model: "claude-sonnet-4-20250514",
+      messages: [
+        { role: "user", content: "u0" },
+        { role: "assistant", content: "a0" },
+        { role: "user", content: "u1" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_mid", name: "bash", input: {} }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu_mid", content: "ok" }],
+        },
+        { role: "user", content: "u_after" },
+        { role: "assistant", content: "a_after" },
+      ],
+    };
+    // Units: [u0, a0, u1, (tu_mid+tr_mid), u_after, a_after] (6 units).
+    // With keep_tail_turns=3 and anchorStepTurns=1, cut=3 lands on (tu_mid+tr_mid),
+    // which advances to u_after (index 4).
+    const resAdvance = await compactConversation(
+      "anthropic_messages",
+      {
+        ...basePolicy,
+        strategy: "sliding_window",
+        max_turns: 4,
+        keep_tail_turns: 3,
+      },
+      withFollowingUser,
+      { anchorStepTurns: 1 },
+    );
+    expect(resAdvance.compacted).toBe(true);
+    assertAnthropicValid(resAdvance.payload);
+    const advancedMsgs = resAdvance.payload.messages as Array<{ role: string; content: unknown }>;
+    expect(JSON.stringify(advancedMsgs[0])).toContain("u_after");
+    expect(JSON.stringify(resAdvance.payload)).not.toContain("tu_mid");
+
+    // Case 2: cut lands on [assistant(tool_use), user(tool_result)] with NO user-starting unit following
+    const allToolPairsTail = makeAnthropicConversation(10);
+    const resSyntheticTool = await compactConversation(
+      "anthropic_messages",
+      {
+        ...basePolicy,
+        strategy: "sliding_window",
+        max_turns: 8,
+        keep_tail_turns: 4,
+      },
+      allToolPairsTail,
+      { anchorStepTurns: 1 },
+    );
+    expect(resSyntheticTool.compacted).toBe(true);
+    assertAnthropicValid(resSyntheticTool.payload);
+    const synMsgs = resSyntheticTool.payload.messages as Array<{ role: string; content: unknown }>;
+    expect(JSON.stringify(synMsgs[0])).toContain("Continuing conversation from compacted window.");
+
+    // Case 3: cut lands on plain assistant turn with NO user-starting unit following
+    const plainAssistantTail = {
+      model: "claude-sonnet-4-20250514",
+      messages: [
+        { role: "user", content: "u0" },
+        { role: "assistant", content: "a0" },
+        { role: "user", content: "u1" },
+        { role: "assistant", content: "a1" },
+      ],
+    };
+    const resSyntheticPlain = await compactConversation(
+      "anthropic_messages",
+      {
+        ...basePolicy,
+        strategy: "sliding_window",
+        max_turns: 2,
+        keep_tail_turns: 1,
+      },
+      plainAssistantTail,
+      { anchorStepTurns: 1 },
+    );
+    expect(resSyntheticPlain.compacted).toBe(true);
+    assertAnthropicValid(resSyntheticPlain.payload);
+    expect(JSON.stringify((resSyntheticPlain.payload.messages as unknown[])[0])).toContain(
+      "Continuing conversation from compacted window.",
+    );
+
+    // Case 4: adjacent same-role string + block content merges cleanly during head_tail
+    const withAdjacentUsers = {
+      model: "claude-sonnet-4-20250514",
+      messages: [
+        { role: "user", content: "start" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_1", name: "read", input: {} }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu_1", content: "body" }],
+        },
+        { role: "user", content: "follow-up text" },
+        { role: "assistant", content: "done" },
+      ],
+    };
+    const resMerged = await compactConversation(
+      "anthropic_messages",
+      {
+        ...basePolicy,
+        strategy: "head_tail",
+        max_turns: 3,
+        keep_head_turns: 0,
+        keep_tail_turns: 2,
+      },
+      withAdjacentUsers,
+      { anchorStepTurns: 1 },
+    );
+    expect(resMerged.compacted).toBe(true);
+    assertAnthropicValid(resMerged.payload);
+  });
+
+  test("50-tool-call chat (100 raw non-system messages, 50 atomic units) triggers compaction at max_turns=80 and leaves <=80 raw messages", async () => {
+    const messages: Record<string, unknown>[] = [
+      { role: "system", content: "System prompt excluded from turn count." },
+    ];
+    for (let i = 0; i < 50; i++) {
+      const id = `call_${i}`;
+      messages.push({
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id,
+            type: "function",
+            function: { name: "bash", arguments: `{"i":${i}}` },
+          },
+        ],
+      });
+      messages.push({
+        role: "tool",
+        tool_call_id: id,
+        name: "bash",
+        content: `Result ${i}: ${"Z".repeat(600)}`,
+      });
+    }
+    const payload = { model: "gpt-4o", messages };
+
+    for (const strategy of ["head_tail", "sliding_window", "summarize_stub"] as const) {
+      const res = await compactConversation(
+        "openai_chat",
+        {
+          ...basePolicy,
+          strategy,
+          max_turns: 80,
+          max_input_tokens: 500_000,
+          keep_head_turns: 1,
+          keep_tail_turns: 45,
+        },
+        payload,
+      );
+      expect(res.compacted).toBe(true);
+      expect(res.turns_before).toBe(50);
+      const nonSystemAfter = (res.payload.messages as Array<{ role: string }>).filter(
+        (m) => m.role !== "system" && m.role !== "developer",
+      );
+      expect(nonSystemAfter.length).toBeLessThanOrEqual(80);
+      expect(validateToolCallIntegrity("openai_chat", res.payload)).toEqual({
+        valid: true,
+        orphanedCalls: [],
+        orphanedResults: [],
+        errors: [],
+      });
+    }
+
+    // hybrid must NOT skip summarization after pruning when raw non-system count is still 100 > 80
+    let summarizerCalls = 0;
+    const hybridRes = await compactConversation(
+      "openai_chat",
+      {
+        ...basePolicy,
+        max_turns: 80,
+        max_input_tokens: 500_000,
+        keep_head_turns: 1,
+        keep_tail_turns: 45,
+      },
+      payload,
+      {
+        strategyOverride: "hybrid",
+        maxToolOutputChars: 200,
+        summarizer: async () => {
+          summarizerCalls += 1;
+          return "Compacted 50-tool-call history.";
+        },
+      },
+    );
+    expect(hybridRes.compacted).toBe(true);
+    expect(summarizerCalls).toBe(1);
+    const hybridNonSystem = (hybridRes.payload.messages as Array<{ role: string }>).filter(
+      (m) => m.role !== "system" && m.role !== "developer",
+    );
+    expect(hybridNonSystem.length).toBeLessThanOrEqual(80);
+    expect(validateToolCallIntegrity("openai_chat", hybridRes.payload).valid).toBe(true);
+  });
+
+  test("openai_responses clusters interleaved reasoning and out-of-order parallel outputs atomically", async () => {
+    const input: Record<string, unknown>[] = [
+      {
+        type: "message",
+        role: "developer",
+        content: [{ type: "input_text", text: "Keep invariants." }],
+      },
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "Inspect repo." }],
+      },
+    ];
+
+    for (let i = 0; i < 12; i++) {
+      const idA = `rc_${i}_a`;
+      const idB = `rc_${i}_b`;
+      input.push({
+        type: "function_call",
+        call_id: idA,
+        name: "read_file",
+        arguments: `{"i":${i}}`,
+      });
+      input.push({
+        type: "reasoning",
+        id: `rs_${i}_1`,
+        summary: [{ type: "summary_text", text: `Interleaved thought ${i}-1` }],
+      });
+      input.push({
+        type: "function_call",
+        call_id: idB,
+        name: "grep",
+        arguments: `{"i":${i}}`,
+      });
+      // Out-of-order output: B returns before A, with another reasoning item in between
+      input.push({
+        type: "function_call_output",
+        call_id: idB,
+        output: `grep result ${i}`,
+      });
+      input.push({
+        type: "reasoning",
+        id: `rs_${i}_2`,
+        summary: [{ type: "summary_text", text: `Interleaved thought ${i}-2` }],
+      });
+      input.push({
+        type: "function_call_output",
+        call_id: idA,
+        output: `file result ${i}`,
+      });
+    }
+    input.push({
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "Done?" }],
+    });
+
+    const payload = { model: "gpt-4.1", input };
+    const res = await compactConversation(
+      "openai_responses",
+      {
+        ...basePolicy,
+        strategy: "head_tail",
+        max_turns: 20,
+        keep_head_turns: 1,
+        keep_tail_turns: 2,
+      },
+      payload,
+      { anchorStepTurns: 1 },
+    );
+
+    expect(res.compacted).toBe(true);
+    expect(validateToolCallIntegrity("openai_responses", res.payload)).toEqual({
+      valid: true,
+      orphanedCalls: [],
+      orphanedResults: [],
+      errors: [],
+    });
+
+    // Every surviving cluster must retain both calls, both outputs, and both interleaved reasoning items
+    const outInput = res.payload.input as Array<Record<string, unknown>>;
+    const presentIds = new Set(outInput.map((item) => item.id).filter(Boolean));
+    const presentCallIds = new Set(
+      outInput
+        .filter((item) => item.type === "function_call")
+        .map((item) => item.call_id),
+    );
+    expect(presentCallIds.size).toBeGreaterThan(0);
+    for (let i = 0; i < 12; i++) {
+      const hasA = presentCallIds.has(`rc_${i}_a`);
+      const hasB = presentCallIds.has(`rc_${i}_b`);
+      expect(hasA).toBe(hasB);
+      expect(presentIds.has(`rs_${i}_1`)).toBe(hasA);
+      expect(presentIds.has(`rs_${i}_2`)).toBe(hasA);
+    }
+  });
+
+  test("createHttpSummarizer avoids duplicate /v1/v1 path segments", async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      requestedUrls.push(String(url));
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: "ok summary" } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    try {
+      for (const baseUrl of [
+        "https://api.example.com/v1",
+        "https://api.example.com/v1/",
+        "https://api.example.com",
+      ]) {
+        const summarizer = createHttpSummarizer({ baseUrl, apiKey: "sk-test" });
+        const summary = await summarizer({
+          protocol: "openai_chat",
+          model: "gpt-4o-mini",
+          text: "hello",
+        });
+        expect(summary).toBe("ok summary");
+      }
+      expect(requestedUrls).toEqual([
+        "https://api.example.com/v1/chat/completions",
+        "https://api.example.com/v1/chat/completions",
+        "https://api.example.com/v1/chat/completions",
+      ]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

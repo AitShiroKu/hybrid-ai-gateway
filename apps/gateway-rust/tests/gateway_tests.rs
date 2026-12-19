@@ -21,8 +21,8 @@ use gateway_rust::{
     config_cache::{ConfigCache, InMemoryConfigStore},
     guardrails::{evaluate_guardrails, redact_sensitive_text, validate_luhn, validate_thai_national_id},
     pool::{
-        compute_session_hash, CircuitBreaker, CircuitState, InMemoryStickyStore, PoolRouter,
-        StickyStore,
+        compute_session_hash, is_account_available, CircuitBreaker, CircuitState,
+        InMemoryStickyStore, PoolRouter, StickyStore,
     },
     proxy_clients::{validate_proxy_url, validate_upstream_url, ProxyClientPool},
     state::AppState,
@@ -797,9 +797,25 @@ async fn smart_pool_priority_wrr_sticky_and_circuit_breaker() {
     assert!(cb.record_failure("acct-x", 10_100));
     assert_eq!(cb.state("acct-x", 10_500), CircuitState::Open);
     assert!(!cb.is_allowable("acct-x", 10_500));
+    assert!(cb.try_acquire_half_open_probe("acct-x", 10_500).is_none());
     assert_eq!(cb.state("acct-x", 11_200), CircuitState::HalfOpen);
+    // is_allowable is strictly read-only: repeated calls stay true until a probe is acquired
     assert!(cb.is_allowable("acct-x", 11_200));
-    assert!(!cb.is_allowable("acct-x", 11_200)); // only 1 probe allowed
+    assert!(cb.is_allowable("acct-x", 11_200));
+    {
+        let _probe = cb
+            .try_acquire_half_open_probe("acct-x", 11_200)
+            .expect("first half-open probe must acquire");
+        assert!(!cb.is_allowable("acct-x", 11_200));
+        assert!(cb.try_acquire_half_open_probe("acct-x", 11_200).is_none());
+    }
+    // Dropping armed guard releases half_open_in_flight
+    assert!(cb.is_allowable("acct-x", 11_200));
+    let mut probe = cb
+        .try_acquire_half_open_probe("acct-x", 11_200)
+        .expect("re-acquire after drop");
+    assert!(!cb.is_allowable("acct-x", 11_200));
+    probe.disarm();
     cb.record_success("acct-x", 120);
     assert_eq!(cb.state("acct-x", 11_200), CircuitState::Closed);
     assert!(cb.is_allowable("acct-x", 11_200));
@@ -1367,4 +1383,769 @@ async fn e2e_responses_to_anthropic_and_turn_guard_reject_releases_hold() {
     assert_eq!(rej_json["error"]["code"], "TURN_GUARD_FAILED");
     assert_eq!(budget.active_hold_count(), 0);
     assert_eq!(budget.get_team_balance("team-r").0, 5_000_000 - 1_590);
+}
+
+// =============================================================================
+// 11. Wave B Production Hardening Regression Tests
+// =============================================================================
+
+#[test]
+fn turn_guard_count_turns_excludes_system_and_developer() {
+    let chat_payload = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "developer", "content": "dev"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"}
+        ]
+    });
+    assert_eq!(turn_guard::count_turns(Protocol::OpenaiChat, &chat_payload), 2);
+
+    let resp_payload = json!({
+        "model": "gpt-4o",
+        "input": [
+            {"role": "system", "content": "sys"},
+            {"role": "developer", "content": "dev"},
+            {"role": "user", "content": "hi"},
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}
+        ]
+    });
+    assert_eq!(
+        turn_guard::count_turns(Protocol::OpenaiResponses, &resp_payload),
+        2
+    );
+
+    let anth_payload = json!({
+        "model": "claude-sonnet-4",
+        "messages": [
+            {"role": "system", "content": "defensive"},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+    assert_eq!(
+        turn_guard::count_turns(Protocol::AnthropicMessages, &anth_payload),
+        1
+    );
+}
+
+#[tokio::test]
+async fn list_models_does_not_lock_out_half_open_account() {
+    let store = Arc::new(InMemoryConfigStore::new());
+    let raw_key = "sk-gw-halfopen";
+    let key_hash = hash_virtual_key(raw_key);
+    let vkey = make_vkey("vk-ho", "team-ho");
+    store.set_vkey(key_hash.clone(), vkey.clone());
+    store.set_snapshot(PoolsSnapshot {
+        version: 1,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-ho".to_string(),
+            name: "ho".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![make_account(
+                "acct-ho",
+                Protocol::OpenaiChat,
+                "https://api.openai.com",
+                100,
+                100,
+                None,
+            )],
+        }],
+    });
+    let cache = Arc::new(ConfigCache::new(store));
+    cache.warm_up().await;
+    let budget = Arc::new(InMemoryBudgetBackend::new());
+    budget.insert_vkey(key_hash, vkey);
+    let sticky = Arc::new(InMemoryStickyStore::new());
+    let telemetry = Arc::new(InMemoryUsageSink::new());
+
+    let mut cfg = GatewayConfig::default();
+    cfg.circuit_failure_threshold = 1;
+    cfg.circuit_cooldown_ms = 1_000;
+    let state = AppState::new(cfg, cache, budget, sticky, telemetry);
+
+    // Trip circuit into Open, then simulate cooldown elapsed (HalfOpen)
+    let past = now_epoch_ms() - 2_000;
+    assert!(state.router.circuit_breaker.record_failure("acct-ho", past));
+    assert_eq!(
+        state.router.circuit_breaker.state("acct-ho", now_epoch_ms()),
+        CircuitState::HalfOpen
+    );
+
+    let gw_url = spawn_axum(build_router(state.clone())).await;
+    let http = reqwest::Client::new();
+
+    for _ in 0..3 {
+        let resp: Value = http
+            .get(format!("{gw_url}/v1/models"))
+            .bearer_auth(raw_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!resp["data"].as_array().unwrap().is_empty());
+    }
+    assert!(state
+        .router
+        .circuit_breaker
+        .is_allowable("acct-ho", now_epoch_ms()));
+}
+
+#[tokio::test]
+async fn select_pool_prefers_healthy_and_low_balance_strict_less_than() {
+    let store = Arc::new(InMemoryConfigStore::new());
+    let mut exact_thresh = make_account(
+        "exact-bal",
+        Protocol::OpenaiChat,
+        "https://a.example.com",
+        100,
+        100,
+        None,
+    );
+    exact_thresh.balance_micro = Some(500);
+    exact_thresh.low_balance_threshold_micro = Some(500);
+
+    let mut below_thresh = make_account(
+        "below-bal",
+        Protocol::OpenaiChat,
+        "https://b.example.com",
+        100,
+        100,
+        None,
+    );
+    below_thresh.balance_micro = Some(499);
+    below_thresh.low_balance_threshold_micro = Some(500);
+
+    let cb = CircuitBreaker::new(2, 1_000);
+    let now = now_epoch_ms();
+    assert!(is_account_available(&exact_thresh, None, &cb, now));
+    assert!(!is_account_available(&below_thresh, None, &cb, now));
+
+    let snapshot = PoolsSnapshot {
+        version: 1,
+        generated_at_ms: now,
+        pools: vec![
+            PoolSnapshotEntry {
+                id: "pool-unhealthy".to_string(),
+                name: "unhealthy".to_string(),
+                routing_strategy: RoutingStrategy::PriorityFailover,
+                sticky_ttl_seconds: 60,
+                turn_guard_policy: None,
+                accounts: vec![below_thresh],
+            },
+            PoolSnapshotEntry {
+                id: "pool-healthy".to_string(),
+                name: "healthy".to_string(),
+                routing_strategy: RoutingStrategy::PriorityFailover,
+                sticky_ttl_seconds: 60,
+                turn_guard_policy: None,
+                accounts: vec![exact_thresh],
+            },
+        ],
+    };
+    store.set_snapshot(snapshot.clone());
+    let cache = ConfigCache::new(store);
+    cache.warm_up().await;
+    let router = PoolRouter::new(2, 1_000);
+    let vkey = make_vkey("vk-sel", "team-sel");
+
+    let picked = router
+        .select_pool(&snapshot, &vkey, "gpt-4o", &cache, now)
+        .expect("pool selected");
+    assert_eq!(picked.id, "pool-healthy");
+}
+
+#[tokio::test]
+async fn config_cache_rejects_stale_pool_updated_accepts_full_reload_and_evicts_clients() {
+    let store = Arc::new(InMemoryConfigStore::new());
+    let a1 = make_account(
+        "acct-1",
+        Protocol::OpenaiChat,
+        "https://api.openai.com",
+        100,
+        100,
+        Some("http://127.0.0.1:8888"),
+    );
+    let a2 = make_account(
+        "acct-2",
+        Protocol::OpenaiChat,
+        "https://api.openai.com",
+        100,
+        100,
+        None,
+    );
+    store.set_snapshot(PoolsSnapshot {
+        version: 10,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-1".to_string(),
+            name: "p1".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![a1.clone(), a2.clone()],
+        }],
+    });
+
+    let cache = ConfigCache::new(store.clone());
+    let clients = Arc::new(ProxyClientPool::new(30));
+    cache.attach_client_pool(Arc::clone(&clients));
+    cache.warm_up().await;
+    assert_eq!(cache.snapshot_version().await, 10);
+
+    // Populate cached clients for acct-1 and acct-2
+    assert!(clients.client_for_account(&a1).is_ok());
+    assert!(clients.client_for_account(&a2).is_ok());
+    assert_eq!(clients.cached_client_count(), 2);
+
+    // Stale PoolUpdated (version 9 < 10) must be ignored and must not evict clients
+    let mut a1_changed = a1.clone();
+    a1_changed.proxy_url = Some("http://127.0.0.1:9999".to_string());
+    store.set_snapshot(PoolsSnapshot {
+        version: 9,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-1".to_string(),
+            name: "p1".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![a1_changed.clone()],
+        }],
+    });
+    cache
+        .handle_invalidation(&ConfigInvalidateEvent {
+            event: ConfigInvalidateEventType::PoolUpdated,
+            entity_id: None,
+            version: 9,
+            ts_ms: now_epoch_ms(),
+        })
+        .await;
+    assert_eq!(cache.snapshot_version().await, 10);
+    assert_eq!(clients.cached_client_count(), 2);
+
+    // FullReload accepts lower version (force=true) and evicts stale clients
+    cache
+        .handle_invalidation(&ConfigInvalidateEvent {
+            event: ConfigInvalidateEventType::FullReload,
+            entity_id: None,
+            version: 9,
+            ts_ms: now_epoch_ms(),
+        })
+        .await;
+    assert_eq!(cache.snapshot_version().await, 9);
+    // Both old a1 (old proxy) and removed a2 must be evicted
+    assert_eq!(clients.cached_client_count(), 0);
+}
+
+#[tokio::test]
+async fn e2e_stream_disconnect_settles_estimates_and_releases_half_open_probe() {
+    let slow_sse_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let s = stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(
+                            "data: {\"id\":\"disc1\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Streaming partial response text without usage yet \"}}]}\n\n",
+                        )),
+                        1,
+                    )),
+                    _ => {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        None
+                    }
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let upstream_url = spawn_axum(slow_sse_app).await;
+
+    let store = Arc::new(InMemoryConfigStore::new());
+    let raw_key = "sk-gw-disc";
+    let key_hash = hash_virtual_key(raw_key);
+    let vkey = make_vkey("vk-disc", "team-disc");
+    store.set_vkey(key_hash.clone(), vkey.clone());
+    store.set_snapshot(PoolsSnapshot {
+        version: 1,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-disc".to_string(),
+            name: "disc".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![make_account(
+                "acct-disc",
+                Protocol::OpenaiChat,
+                &upstream_url,
+                100,
+                100,
+                None,
+            )],
+        }],
+    });
+    let cache = Arc::new(ConfigCache::new(store));
+    cache.warm_up().await;
+    let budget = Arc::new(InMemoryBudgetBackend::new());
+    budget.insert_vkey(key_hash, vkey);
+    budget.set_team_balance("team-disc", 10_000_000);
+    let sticky = Arc::new(InMemoryStickyStore::new());
+    let telemetry = Arc::new(InMemoryUsageSink::new());
+
+    let mut cfg = GatewayConfig::default();
+    cfg.allow_insecure_upstream_http = true;
+    cfg.circuit_failure_threshold = 1;
+    cfg.circuit_cooldown_ms = 1_000;
+    let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
+
+    // Put account into HalfOpen before streaming request
+    let past = now_epoch_ms() - 2_000;
+    assert!(state.router.circuit_breaker.record_failure("acct-disc", past));
+    assert_eq!(
+        state.router.circuit_breaker.state("acct-disc", now_epoch_ms()),
+        CircuitState::HalfOpen
+    );
+
+    let gw_url = spawn_axum(build_router(state.clone())).await;
+    let http = reqwest::Client::new();
+
+    let mut resp = http
+        .post(format!("{gw_url}/v1/chat/completions"))
+        .bearer_auth(raw_key)
+        .json(&json!({
+            "model": "gpt-4o",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Hello stream please send data"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Read first chunk so upstream stream is active and bytes were yielded
+    let first = resp.chunk().await.unwrap().expect("first SSE chunk");
+    assert!(!first.is_empty());
+    // Disconnect mid-stream by dropping response
+    drop(resp);
+
+    // Wait briefly for server task + StreamFinalizeGuard::drop settlement spawn
+    let mut settled = false;
+    for _ in 0..40 {
+        if budget.active_hold_count() == 0 && !telemetry.events().is_empty() {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(settled, "hold must be settled after client disconnect");
+    let events = telemetry.events();
+    assert_eq!(events[0].error_code, "CLIENT_DISCONNECTED");
+    assert!(events[0].input_tokens > 0);
+    assert!(events[0].output_tokens > 0);
+    assert!(events[0].actual_cost_micro > 0);
+    assert!(state
+        .router
+        .circuit_breaker
+        .is_allowable("acct-disc", now_epoch_ms()));
+}
+
+#[tokio::test]
+async fn e2e_failover_401_402_403_v1_dedup_anthropic_beta_stream_opts_and_max_output_clamp() {
+    let failover_statuses = [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::PAYMENT_REQUIRED,
+        StatusCode::FORBIDDEN,
+    ];
+
+    for bad_status in failover_statuses {
+        let primary_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move { (bad_status, "auth/quota failure") }),
+        );
+        let primary_url = spawn_axum(primary_app).await;
+
+        let seen_body = Arc::new(std::sync::Mutex::new(Value::Null));
+        let sb = Arc::clone(&seen_body);
+        let backup_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let sb = Arc::clone(&sb);
+                async move {
+                    *sb.lock().unwrap() = body.clone();
+                    if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                            Ok(Bytes::from("data: {\"id\":\"ok\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")),
+                            Ok(Bytes::from("data: {\"id\":\"ok\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n")),
+                            Ok(Bytes::from("data: [DONE]\n\n")),
+                        ];
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from_stream(stream::iter(chunks)))
+                            .unwrap()
+                    } else {
+                        Json(json!({
+                            "id": "ok",
+                            "object": "chat.completion",
+                            "model": "gpt-4o",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let backup_url = spawn_axum(backup_app).await;
+        // Include trailing /v1 on backup base_url to verify no /v1/v1 duplication!
+        let backup_v1_url = format!("{backup_url}/v1");
+
+        let store = Arc::new(InMemoryConfigStore::new());
+        let raw_key = "sk-gw-fail";
+        let key_hash = hash_virtual_key(raw_key);
+        let mut vkey = make_vkey("vk-fail", "team-fail");
+        // Explicitly keep guardrail enabled=false to prove routes.rs clamps independently!
+        vkey.guardrail_config.enabled = false;
+        vkey.guardrail_config.max_output_tokens = Some(128);
+        store.set_vkey(key_hash.clone(), vkey.clone());
+        store.set_snapshot(PoolsSnapshot {
+            version: 1,
+            generated_at_ms: now_epoch_ms(),
+            pools: vec![PoolSnapshotEntry {
+                id: "pool-fail".to_string(),
+                name: "fail".to_string(),
+                routing_strategy: RoutingStrategy::PriorityFailover,
+                sticky_ttl_seconds: 60,
+                turn_guard_policy: None,
+                accounts: vec![
+                    make_account("primary", Protocol::OpenaiChat, &primary_url, 100, 100, None),
+                    make_account("backup", Protocol::OpenaiChat, &backup_v1_url, 50, 100, None),
+                ],
+            }],
+        });
+
+        let cache = Arc::new(ConfigCache::new(store));
+        cache.warm_up().await;
+        let budget = Arc::new(InMemoryBudgetBackend::new());
+        budget.insert_vkey(key_hash, vkey);
+        budget.set_team_balance("team-fail", 10_000_000);
+        let sticky = Arc::new(InMemoryStickyStore::new());
+        let telemetry = Arc::new(InMemoryUsageSink::new());
+
+        let mut cfg = GatewayConfig::default();
+        cfg.allow_insecure_upstream_http = true;
+        cfg.circuit_failure_threshold = 1;
+        let state = AppState::new(cfg, cache, budget, sticky, telemetry.clone());
+        let gw_url = spawn_axum(build_router(state.clone())).await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("{gw_url}/v1/chat/completions"))
+            .bearer_auth(raw_key)
+            .json(&json!({
+                "model": "gpt-4o",
+                "stream": true,
+                "stream_options": {},
+                "max_tokens": 999,
+                "max_completion_tokens": 888,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "failed for {bad_status}");
+        let _ = resp.text().await.unwrap();
+
+        let captured = seen_body.lock().unwrap().clone();
+        assert_eq!(captured["stream_options"]["include_usage"], true);
+        assert_eq!(captured["max_tokens"], 128);
+        assert_eq!(captured["max_completion_tokens"], 128);
+        assert!(captured.get("max_output_tokens").is_none());
+
+        assert_eq!(
+            state.router.circuit_breaker.state("primary", now_epoch_ms()),
+            CircuitState::Open,
+            "primary circuit must record failure on {bad_status}"
+        );
+        let evts = telemetry.events();
+        assert_eq!(evts.len(), 1);
+        assert_eq!(evts[0].upstream_account_id, "backup");
+    }
+
+    // Verify anthropic-beta header forwards to Anthropic upstream and /v1/ is not duplicated
+    let seen_beta = Arc::new(std::sync::Mutex::new(None::<String>));
+    let sb = Arc::clone(&seen_beta);
+    let anth_app = Router::new().route(
+        "/v1/messages",
+        post(move |headers: HeaderMap| {
+            let sb = Arc::clone(&sb);
+            async move {
+                *sb.lock().unwrap() = headers
+                    .get("anthropic-beta")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                Json(json!({
+                    "id": "msg_beta",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 5, "output_tokens": 2}
+                }))
+            }
+        }),
+    );
+    let anth_url = format!("{}/v1/", spawn_axum(anth_app).await);
+
+    let store = Arc::new(InMemoryConfigStore::new());
+    let raw_key = "sk-gw-beta";
+    let key_hash = hash_virtual_key(raw_key);
+    let vkey = make_vkey("vk-beta", "team-beta");
+    store.set_vkey(key_hash.clone(), vkey.clone());
+    store.set_snapshot(PoolsSnapshot {
+        version: 1,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-beta".to_string(),
+            name: "beta".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![make_account(
+                "anth-beta",
+                Protocol::AnthropicMessages,
+                &anth_url,
+                100,
+                100,
+                None,
+            )],
+        }],
+    });
+    let cache = Arc::new(ConfigCache::new(store));
+    cache.warm_up().await;
+    let budget = Arc::new(InMemoryBudgetBackend::new());
+    budget.insert_vkey(key_hash, vkey);
+    budget.set_team_balance("team-beta", 10_000_000);
+    let sticky = Arc::new(InMemoryStickyStore::new());
+    let telemetry = Arc::new(InMemoryUsageSink::new());
+
+    let mut cfg = GatewayConfig::default();
+    cfg.allow_insecure_upstream_http = true;
+    let state = AppState::new(cfg, cache, budget, sticky, telemetry);
+    let gw_url = spawn_axum(build_router(state)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{gw_url}/v1/messages"))
+        .header("x-api-key", raw_key)
+        .header("anthropic-beta", "prompt-caching-2024-07-31")
+        .json(&json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        seen_beta.lock().unwrap().as_deref(),
+        Some("prompt-caching-2024-07-31")
+    );
+}
+
+#[tokio::test]
+async fn e2e_invalid_upstream_json_emits_usage_and_records_failure() {
+    let bad_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { (StatusCode::OK, "<html>not json</html>") }),
+    );
+    let bad_url = spawn_axum(bad_app).await;
+
+    let store = Arc::new(InMemoryConfigStore::new());
+    let raw_key = "sk-gw-badjson";
+    let key_hash = hash_virtual_key(raw_key);
+    let vkey = make_vkey("vk-bj", "team-bj");
+    store.set_vkey(key_hash.clone(), vkey.clone());
+    store.set_snapshot(PoolsSnapshot {
+        version: 1,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-bj".to_string(),
+            name: "bj".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![make_account(
+                "acct-bj",
+                Protocol::OpenaiChat,
+                &bad_url,
+                100,
+                100,
+                None,
+            )],
+        }],
+    });
+    let cache = Arc::new(ConfigCache::new(store));
+    cache.warm_up().await;
+    let budget = Arc::new(InMemoryBudgetBackend::new());
+    budget.insert_vkey(key_hash, vkey);
+    budget.set_team_balance("team-bj", 10_000_000);
+    let sticky = Arc::new(InMemoryStickyStore::new());
+    let telemetry = Arc::new(InMemoryUsageSink::new());
+
+    let mut cfg = GatewayConfig::default();
+    cfg.allow_insecure_upstream_http = true;
+    cfg.circuit_failure_threshold = 1;
+    let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
+    let gw_url = spawn_axum(build_router(state.clone())).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{gw_url}/v1/chat/completions"))
+        .bearer_auth(raw_key)
+        .json(&json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let err_json: Value = resp.json().await.unwrap();
+    assert_eq!(err_json["error"]["code"], "INVALID_UPSTREAM_JSON");
+    assert_eq!(budget.active_hold_count(), 0);
+    assert_eq!(
+        state.router.circuit_breaker.state("acct-bj", now_epoch_ms()),
+        CircuitState::Open
+    );
+    let events = telemetry.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].error_code, "INVALID_UPSTREAM_JSON");
+    assert_eq!(events[0].status_code, 502);
+}
+
+#[test]
+fn sse_cross_protocol_dense_tool_indices_empty_id_anthropic_order_and_responses_output() {
+    // 1. Anthropic -> OpenAI Chat: thinking(0), text(1), tool_use(2), tool_use(3) -> dense tool_calls[].index 0, 1
+    let anth_sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_dense\",\"model\":\"claude-sonnet-4\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"hmm\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_a\",\"name\":\"fn_a\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_b\",\"name\":\"fn_b\",\"input\":{}}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":15}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let mut tr_chat = SseTranslator::new(Protocol::AnthropicMessages, Protocol::OpenaiChat);
+    let mut out = tr_chat.feed_chunk(anth_sse.as_bytes());
+    out.extend_from_slice(&tr_chat.finish());
+    let chat_text = String::from_utf8(out).unwrap();
+    let tool_indices: Vec<u64> = chat_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["choices"][0]["delta"]["tool_calls"][0]["index"].as_u64())
+        .collect();
+    assert_eq!(tool_indices, vec![0, 0, 1]);
+
+    // 2. OpenAI Chat -> Anthropic: ignores id:"", skips duplicate ToolCallStart, closes blocks in order
+    let chat_sse = concat!(
+        "data: {\"id\":\"c_ord\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"r\"}}]}\n\n",
+        "data: {\"id\":\"c_ord\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"txt\"}}]}\n\n",
+        "data: {\"id\":\"c_ord\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"c_ord\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_real\",\"type\":\"function\",\"function\":{\"name\":\"do_it\",\"arguments\":\"\"}}]}}]}\n\n",
+        "data: {\"id\":\"c_ord\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_real\",\"type\":\"function\",\"function\":{\"name\":\"do_it\",\"arguments\":\"{\\\"k\\\":2}\"}}]}}]}\n\n",
+        "data: {\"id\":\"c_ord\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let mut tr_anth = SseTranslator::new(Protocol::OpenaiChat, Protocol::AnthropicMessages);
+    let mut out = tr_anth.feed_chunk(chat_sse.as_bytes());
+    out.extend_from_slice(&tr_anth.finish());
+    let anth_text = String::from_utf8(out).unwrap();
+    let parsed_events: Vec<Value> = anth_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .collect();
+    let tool_starts = parsed_events
+        .iter()
+        .filter(|e| e["type"] == "content_block_start" && e["content_block"]["type"] == "tool_use")
+        .count();
+    assert_eq!(tool_starts, 1);
+    assert!(!anth_text.contains("\"id\":\"\""));
+    let stop_indices: Vec<u64> = parsed_events
+        .iter()
+        .filter(|e| e["type"] == "content_block_stop")
+        .map(|e| e["index"].as_u64().unwrap())
+        .collect();
+    assert_eq!(stop_indices, vec![0, 1, 2]);
+    // Ensure thinking block stop (0) precedes text block start (1), and text stop (1) precedes tool start (2)
+    let pos_stop_0 = parsed_events
+        .iter()
+        .position(|e| e["type"] == "content_block_stop" && e["index"] == 0)
+        .unwrap();
+    let pos_start_1 = parsed_events
+        .iter()
+        .position(|e| e["type"] == "content_block_start" && e["index"] == 1)
+        .unwrap();
+    let pos_stop_1 = parsed_events
+        .iter()
+        .position(|e| e["type"] == "content_block_stop" && e["index"] == 1)
+        .unwrap();
+    let pos_start_2 = parsed_events
+        .iter()
+        .position(|e| e["type"] == "content_block_start" && e["index"] == 2)
+        .unwrap();
+    assert!(pos_stop_0 < pos_start_1);
+    assert!(pos_stop_1 < pos_start_2);
+
+    // 3. OpenAI Chat -> OpenAI Responses: emits message output_item.added and full output array in response.completed
+    let mut tr_resp = SseTranslator::new(Protocol::OpenaiChat, Protocol::OpenaiResponses);
+    let mut out = tr_resp.feed_chunk(chat_sse.as_bytes());
+    out.extend_from_slice(&tr_resp.finish());
+    let resp_text = String::from_utf8(out).unwrap();
+    let resp_events: Vec<Value> = resp_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .collect();
+    let msg_added_pos = resp_events
+        .iter()
+        .position(|e| {
+            e["type"] == "response.output_item.added"
+                && e["item"]["type"] == "message"
+                && e["item"]["role"] == "assistant"
+                && e["item"]["content"] == json!([])
+                && e["item"]["status"] == "in_progress"
+        })
+        .expect("message output_item.added must be emitted");
+    let text_delta_pos = resp_events
+        .iter()
+        .position(|e| e["type"] == "response.output_text.delta")
+        .expect("text delta must be emitted");
+    assert!(msg_added_pos < text_delta_pos);
+    let completed = resp_events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .expect("response.completed must be emitted");
+    let output = completed["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[0]["type"], "message");
+    assert_eq!(output[0]["content"][0]["text"], "txt");
+    assert_eq!(output[1]["type"], "function_call");
+    assert_eq!(output[1]["id"], "call_real");
+    assert_eq!(output[1]["call_id"], "call_real");
+    assert_eq!(output[1]["name"], "do_it");
+    assert_eq!(output[1]["arguments"], "{\"k\":2}");
 }

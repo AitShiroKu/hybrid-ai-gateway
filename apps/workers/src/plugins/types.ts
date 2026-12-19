@@ -28,6 +28,7 @@ export interface PluginAccountRecord {
   balanceMicro: bigint | null;
   lowBalanceThresholdMicro: bigint | null;
   status: AccountStatus;
+  lastCheckinAt?: Date | null;
 }
 
 export interface PluginContext {

@@ -5,6 +5,14 @@ use serde_json::{json, Value};
 use crate::translate::{CanonicalStopReason, CanonicalStreamEvent, CanonicalUsage};
 use crate::types::Protocol;
 
+struct ResponsesToolItem {
+    index: usize,
+    id: String,
+    call_id: String,
+    name: String,
+    arguments: String,
+}
+
 /// Stateful frame-by-frame SSE translator supporting all 3x3 protocol pairs.
 pub struct SseTranslator {
     from: Protocol,
@@ -21,6 +29,8 @@ pub struct SseTranslator {
     out_text_block: Option<usize>,
     out_thinking_block: Option<usize>,
     tool_blocks: HashMap<usize, (usize, String, String)>, // upstream_idx -> (out_idx, id, name)
+    out_tool_index_map: HashMap<usize, usize>,            // canonical_idx -> dense 0-based tool_calls[].index
+    next_out_tool_index: usize,
     usage: CanonicalUsage,
     anthropic_uncached_in: i64,
     anthropic_cache_read: i64,
@@ -29,6 +39,10 @@ pub struct SseTranslator {
     last_stop_reason: CanonicalStopReason,
     // Output tracking for Responses / Anthropic block closure
     responses_seq: usize,
+    responses_message_item_added: bool,
+    responses_message_output_index: Option<usize>,
+    responses_text_buf: String,
+    responses_tool_items: Vec<ResponsesToolItem>,
     open_out_tool_blocks: Vec<usize>,
 }
 
@@ -49,6 +63,8 @@ impl SseTranslator {
             out_text_block: None,
             out_thinking_block: None,
             tool_blocks: HashMap::new(),
+            out_tool_index_map: HashMap::new(),
+            next_out_tool_index: 0,
             usage: CanonicalUsage::default(),
             anthropic_uncached_in: 0,
             anthropic_cache_read: 0,
@@ -56,6 +72,10 @@ impl SseTranslator {
             saw_tool_call: false,
             last_stop_reason: CanonicalStopReason::EndTurn,
             responses_seq: 0,
+            responses_message_item_added: false,
+            responses_message_output_index: None,
+            responses_text_buf: String::new(),
+            responses_tool_items: Vec::new(),
             open_out_tool_blocks: Vec::new(),
         }
     }
@@ -213,21 +233,29 @@ impl SseTranslator {
                         let upstream_idx =
                             tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                         let func = tc.get("function");
-                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
-                            let name = func
-                                .and_then(|f| f.get("name"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            let out_idx = self.allocate_block();
-                            self.saw_tool_call = true;
-                            self.tool_blocks
-                                .insert(upstream_idx, (out_idx, id.to_string(), name.clone()));
-                            out.push(CanonicalStreamEvent::ToolCallStart {
-                                index: out_idx,
-                                id: id.to_string(),
-                                name,
-                            });
+                        if let Some(id) = tc
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !self.tool_blocks.contains_key(&upstream_idx) {
+                                let name = func
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                let out_idx = self.allocate_block();
+                                self.saw_tool_call = true;
+                                self.tool_blocks.insert(
+                                    upstream_idx,
+                                    (out_idx, id.to_string(), name.clone()),
+                                );
+                                out.push(CanonicalStreamEvent::ToolCallStart {
+                                    index: out_idx,
+                                    id: id.to_string(),
+                                    name,
+                                });
+                            }
                         }
                         if let Some(args) = func
                             .and_then(|f| f.get("arguments"))
@@ -696,6 +724,7 @@ impl SseTranslator {
                 );
             }
             CanonicalStreamEvent::ToolCallStart { index, id, name } => {
+                let tool_idx = self.map_out_tool_index(index);
                 write_sse_data(
                     out,
                     &json!({
@@ -706,7 +735,7 @@ impl SseTranslator {
                             "index": 0,
                             "delta": {
                                 "tool_calls": [{
-                                    "index": index,
+                                    "index": tool_idx,
                                     "id": id,
                                     "type": "function",
                                     "function": { "name": name, "arguments": "" }
@@ -721,6 +750,7 @@ impl SseTranslator {
                 index,
                 arguments_delta,
             } => {
+                let tool_idx = self.map_out_tool_index(index);
                 write_sse_data(
                     out,
                     &json!({
@@ -731,7 +761,7 @@ impl SseTranslator {
                             "index": 0,
                             "delta": {
                                 "tool_calls": [{
-                                    "index": index,
+                                    "index": tool_idx,
                                     "function": { "arguments": arguments_delta }
                                 }]
                             },
@@ -829,6 +859,28 @@ impl SseTranslator {
                 );
             }
             CanonicalStreamEvent::TextDelta { index, text } => {
+                if !self.responses_message_item_added {
+                    self.responses_message_item_added = true;
+                    self.responses_message_output_index = Some(index);
+                    let seq = self.next_seq();
+                    write_sse_event(
+                        out,
+                        "response.output_item.added",
+                        &json!({
+                            "type": "response.output_item.added",
+                            "sequence_number": seq,
+                            "output_index": index,
+                            "item": {
+                                "id": format!("msg_{}", self.message_id),
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [],
+                                "status": "in_progress"
+                            }
+                        }),
+                    );
+                }
+                self.responses_text_buf.push_str(&text);
                 let seq = self.next_seq();
                 write_sse_event(
                     out,
@@ -843,6 +895,23 @@ impl SseTranslator {
                 );
             }
             CanonicalStreamEvent::ToolCallStart { index, id, name } => {
+                if let Some(existing) = self
+                    .responses_tool_items
+                    .iter_mut()
+                    .find(|t| t.index == index)
+                {
+                    existing.id = id.clone();
+                    existing.call_id = id.clone();
+                    existing.name = name.clone();
+                } else {
+                    self.responses_tool_items.push(ResponsesToolItem {
+                        index,
+                        id: id.clone(),
+                        call_id: id.clone(),
+                        name: name.clone(),
+                        arguments: String::new(),
+                    });
+                }
                 let seq = self.next_seq();
                 write_sse_event(
                     out,
@@ -866,6 +935,21 @@ impl SseTranslator {
                 index,
                 arguments_delta,
             } => {
+                if let Some(existing) = self
+                    .responses_tool_items
+                    .iter_mut()
+                    .find(|t| t.index == index)
+                {
+                    existing.arguments.push_str(&arguments_delta);
+                } else {
+                    self.responses_tool_items.push(ResponsesToolItem {
+                        index,
+                        id: format!("call_{index}"),
+                        call_id: format!("call_{index}"),
+                        name: String::new(),
+                        arguments: arguments_delta.clone(),
+                    });
+                }
                 let seq = self.next_seq();
                 write_sse_event(
                     out,
@@ -910,6 +994,39 @@ impl SseTranslator {
                     CanonicalStopReason::MaxTokens => ("response.incomplete", "incomplete"),
                     _ => ("response.completed", "completed"),
                 };
+                let mut output_items: Vec<(usize, Value)> = Vec::new();
+                if self.responses_message_item_added {
+                    let msg_idx = self.responses_message_output_index.unwrap_or(0);
+                    output_items.push((
+                        msg_idx,
+                        json!({
+                            "id": format!("msg_{}", self.message_id),
+                            "type": "message",
+                            "role": "assistant",
+                            "status": status,
+                            "content": [{
+                                "type": "output_text",
+                                "text": self.responses_text_buf,
+                                "annotations": []
+                            }]
+                        }),
+                    ));
+                }
+                for item in &self.responses_tool_items {
+                    output_items.push((
+                        item.index,
+                        json!({
+                            "id": item.id,
+                            "call_id": item.call_id,
+                            "type": "function_call",
+                            "name": item.name,
+                            "arguments": item.arguments,
+                            "status": status
+                        }),
+                    ));
+                }
+                output_items.sort_by_key(|(idx, _)| *idx);
+                let output_array: Vec<Value> = output_items.into_iter().map(|(_, v)| v).collect();
                 write_sse_event(
                     out,
                     evt_name,
@@ -921,6 +1038,7 @@ impl SseTranslator {
                             "object": "response",
                             "status": status,
                             "model": self.model,
+                            "output": output_array,
                             "usage": usage_obj
                         }
                     }),
@@ -964,6 +1082,7 @@ impl SseTranslator {
             }
             CanonicalStreamEvent::ThinkingDelta { index, text } => {
                 if self.out_thinking_block != Some(index) {
+                    self.close_open_non_tool_blocks(out);
                     self.out_thinking_block = Some(index);
                     write_sse_event(
                         out,
@@ -987,6 +1106,7 @@ impl SseTranslator {
             }
             CanonicalStreamEvent::TextDelta { index, text } => {
                 if self.out_text_block != Some(index) {
+                    self.close_open_non_tool_blocks(out);
                     self.out_text_block = Some(index);
                     write_sse_event(
                         out,
@@ -1009,6 +1129,7 @@ impl SseTranslator {
                 );
             }
             CanonicalStreamEvent::ToolCallStart { index, id, name } => {
+                self.close_open_non_tool_blocks(out);
                 if !self.open_out_tool_blocks.contains(&index) {
                     self.open_out_tool_blocks.push(index);
                 }
@@ -1063,21 +1184,16 @@ impl SseTranslator {
                     return;
                 }
                 self.finished_emitted = true;
-                for idx in self.open_out_tool_blocks.drain(..) {
-                    write_sse_event(
-                        out,
-                        "content_block_stop",
-                        &json!({ "type": "content_block_stop", "index": idx }),
-                    );
-                }
+                let mut remaining: Vec<usize> = self.open_out_tool_blocks.drain(..).collect();
                 if let Some(idx) = self.out_thinking_block.take() {
-                    write_sse_event(
-                        out,
-                        "content_block_stop",
-                        &json!({ "type": "content_block_stop", "index": idx }),
-                    );
+                    remaining.push(idx);
                 }
                 if let Some(idx) = self.out_text_block.take() {
+                    remaining.push(idx);
+                }
+                remaining.sort_unstable();
+                remaining.dedup();
+                for idx in remaining {
                     write_sse_event(
                         out,
                         "content_block_stop",
@@ -1114,6 +1230,36 @@ impl SseTranslator {
                     &json!({ "type": "message_stop" }),
                 );
             }
+        }
+    }
+
+    fn map_out_tool_index(&mut self, canonical_index: usize) -> usize {
+        if let Some(&mapped) = self.out_tool_index_map.get(&canonical_index) {
+            mapped
+        } else {
+            let mapped = self.next_out_tool_index;
+            self.next_out_tool_index += 1;
+            self.out_tool_index_map.insert(canonical_index, mapped);
+            mapped
+        }
+    }
+
+    fn close_open_non_tool_blocks(&mut self, out: &mut Vec<u8>) {
+        let mut to_close = Vec::new();
+        if let Some(idx) = self.out_thinking_block.take() {
+            to_close.push(idx);
+        }
+        if let Some(idx) = self.out_text_block.take() {
+            to_close.push(idx);
+        }
+        to_close.sort_unstable();
+        to_close.dedup();
+        for idx in to_close {
+            write_sse_event(
+                out,
+                "content_block_stop",
+                &json!({ "type": "content_block_stop", "index": idx }),
+            );
         }
     }
 

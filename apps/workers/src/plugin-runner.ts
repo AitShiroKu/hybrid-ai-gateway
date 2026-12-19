@@ -101,13 +101,17 @@ export interface PluginRunnerOptions {
   defaultJitterMinMs?: number;
   defaultJitterMaxMs?: number;
   defaultIntervalMs?: number;
-  versionCounter?: () => number;
+  checkinCooldownMs?: number;
+  concurrency?: number;
+  versionCounter?: () => number | Promise<number>;
   logger?: PluginLogger;
 }
 
 const DEFAULT_JITTER_MIN_MS = 1_000;
 const DEFAULT_JITTER_MAX_MS = 15_000;
 const DEFAULT_INTERVAL_MS = 5 * 60_000;
+const DEFAULT_CHECKIN_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_CONCURRENCY = 4;
 
 export function computeJitterMs(
   minMs: number,
@@ -235,6 +239,7 @@ interface JoinedAccountRow {
   balance_micro: string | bigint | null;
   low_balance_threshold_micro: string | bigint | null;
   status: AccountStatus;
+  last_checkin_at: Date | string | null;
   proxy_protocol: string | null;
   proxy_host: string | null;
   proxy_port: number | null;
@@ -245,6 +250,7 @@ interface JoinedAccountRow {
 export function createPostgresAccountRepository(
   sqlClient: SqlClient,
   secretEncryptionKey: string,
+  logger: PluginLogger = createMaskedLogger(),
 ): AccountRepository {
   return {
     async listAccounts(): Promise<PluginAccountRecord[]> {
@@ -260,6 +266,7 @@ export function createPostgresAccountRepository(
           a.balance_micro,
           a.low_balance_threshold_micro,
           a.status,
+          a.last_checkin_at,
           p.protocol AS proxy_protocol,
           p.host AS proxy_host,
           p.port AS proxy_port,
@@ -269,45 +276,60 @@ export function createPostgresAccountRepository(
         LEFT JOIN proxies p ON a.proxy_id = p.id
       `;
 
-      return rows.map((row) => {
-        const apiKey = decryptSecret(
-          row.api_key_encrypted,
-          secretEncryptionKey,
-        );
-        const pluginConfig = decryptAccountPluginConfig(
-          row.plugin_config,
-          secretEncryptionKey,
-        );
-        const proxy =
-          row.proxy_protocol && row.proxy_host && row.proxy_port !== null
-            ? {
-                protocol: row.proxy_protocol,
-                host: row.proxy_host,
-                port: row.proxy_port,
-                username: row.proxy_username,
-                passwordEncrypted: row.proxy_password_encrypted,
-              }
-            : null;
-        const proxyUrl = buildProxyUrlFromRow(proxy, secretEncryptionKey);
+      const accounts: PluginAccountRecord[] = [];
+      for (const row of rows) {
+        try {
+          const apiKey = decryptSecret(
+            row.api_key_encrypted,
+            secretEncryptionKey,
+          );
+          const pluginConfig = decryptAccountPluginConfig(
+            row.plugin_config,
+            secretEncryptionKey,
+          );
+          const proxy =
+            row.proxy_protocol && row.proxy_host && row.proxy_port !== null
+              ? {
+                  protocol: row.proxy_protocol,
+                  host: row.proxy_host,
+                  port: row.proxy_port,
+                  username: row.proxy_username,
+                  passwordEncrypted: row.proxy_password_encrypted,
+                }
+              : null;
+          const proxyUrl = buildProxyUrlFromRow(proxy, secretEncryptionKey);
 
-        return {
-          id: row.id,
-          name: row.name,
-          providerType: row.provider_type,
-          protocol: row.protocol,
-          baseUrl: row.base_url,
-          apiKey,
-          proxyUrl,
-          pluginConfig,
-          balanceMicro:
-            row.balance_micro === null ? null : BigInt(row.balance_micro),
-          lowBalanceThresholdMicro:
-            row.low_balance_threshold_micro === null
-              ? null
-              : BigInt(row.low_balance_threshold_micro),
-          status: row.status,
-        };
-      });
+          accounts.push({
+            id: row.id,
+            name: row.name,
+            providerType: row.provider_type,
+            protocol: row.protocol,
+            baseUrl: row.base_url,
+            apiKey,
+            proxyUrl,
+            pluginConfig,
+            balanceMicro:
+              row.balance_micro === null ? null : BigInt(row.balance_micro),
+            lowBalanceThresholdMicro:
+              row.low_balance_threshold_micro === null
+                ? null
+                : BigInt(row.low_balance_threshold_micro),
+            status: row.status,
+            lastCheckinAt: row.last_checkin_at
+              ? new Date(row.last_checkin_at)
+              : null,
+          });
+        } catch (err) {
+          logger.error(
+            `[plugin-runner] Skipping account "${row.name}" due to secret decryption error`,
+            {
+              account_id: row.id,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
+      }
+      return accounts;
     },
 
     async updateAccountState(id, patch) {
@@ -356,6 +378,12 @@ export function createRedisAvailabilityPublisher(
   };
 }
 
+export function createRedisVersionCounter(
+  redis: Redis,
+): () => Promise<number> {
+  return async () => redis.incr("gw:config:version");
+}
+
 export class PluginRunner {
   private readonly repo: AccountRepository;
   private readonly publisher: AvailabilityPublisher;
@@ -367,8 +395,10 @@ export class PluginRunner {
   private readonly defaultJitterMinMs: number;
   private readonly defaultJitterMaxMs: number;
   private readonly defaultIntervalMs: number;
+  private readonly checkinCooldownMs: number;
+  private readonly concurrency: number;
   private readonly baseLogger: PluginLogger;
-  private readonly versionCounter: () => number;
+  private readonly versionCounter: () => number | Promise<number>;
   private localVersion = 0;
   private abortController: AbortController | null = null;
 
@@ -385,6 +415,12 @@ export class PluginRunner {
     this.defaultJitterMaxMs =
       options.defaultJitterMaxMs ?? DEFAULT_JITTER_MAX_MS;
     this.defaultIntervalMs = options.defaultIntervalMs ?? DEFAULT_INTERVAL_MS;
+    this.checkinCooldownMs =
+      options.checkinCooldownMs ?? DEFAULT_CHECKIN_COOLDOWN_MS;
+    this.concurrency = Math.max(
+      1,
+      Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY),
+    );
     this.baseLogger = options.logger ?? createMaskedLogger();
     this.versionCounter =
       options.versionCounter ??
@@ -481,25 +517,52 @@ export class PluginRunner {
 
     const tsMs = this.now();
     let checkedIn = false;
+    let shouldUpdateLastCheckin = false;
     let balanceMicro: bigint | null = account.balanceMicro;
     let healthy: boolean | null = null;
+    let healthError: string | null = null;
     let lastError: string | null = null;
 
-    try {
-      const checkInRes = await plugin.checkIn(account, ctx);
-      checkedIn = checkInRes.checkedIn;
-      if (checkInRes.balanceMicro !== undefined && checkInRes.balanceMicro !== null) {
-        balanceMicro = checkInRes.balanceMicro;
-      }
-      if (!checkInRes.ok) {
-        lastError = checkInRes.message;
-      }
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : "checkIn threw";
-      logger.warn(
-        `[plugin-runner] checkIn error for account "${account.name}": ${lastError}`,
-        { account_id: account.id, plugin: pluginName },
+    const cooldownMs = readJitterBound(
+      account.pluginConfig,
+      "checkin_cooldown_ms",
+      this.checkinCooldownMs,
+    );
+    const lastCheckinMs = account.lastCheckinAt?.getTime();
+    const withinCheckinCooldown =
+      lastCheckinMs !== undefined &&
+      Number.isFinite(lastCheckinMs) &&
+      tsMs - lastCheckinMs < cooldownMs;
+
+    if (withinCheckinCooldown) {
+      logger.info(
+        `[plugin-runner] Skipping checkIn for account "${account.name}": within cooldown window`,
+        {
+          account_id: account.id,
+          plugin: pluginName,
+          cooldown_ms: cooldownMs,
+        },
       );
+    } else {
+      try {
+        const checkInRes = await plugin.checkIn(account, ctx);
+        checkedIn = checkInRes.checkedIn;
+        if (checkInRes.checkedIn || checkInRes.alreadyCheckedIn) {
+          shouldUpdateLastCheckin = true;
+        }
+        if (checkInRes.balanceMicro !== undefined && checkInRes.balanceMicro !== null) {
+          balanceMicro = checkInRes.balanceMicro;
+        }
+        if (!checkInRes.ok) {
+          lastError = checkInRes.message;
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "checkIn threw";
+        logger.warn(
+          `[plugin-runner] checkIn error for account "${account.name}": ${lastError}`,
+          { account_id: account.id, plugin: pluginName },
+        );
+      }
     }
 
     try {
@@ -521,12 +584,16 @@ export class PluginRunner {
     try {
       const healthRes = await plugin.healthCheck(account, ctx);
       healthy = healthRes.ok;
-      if (!healthRes.ok && !lastError) {
-        lastError = healthRes.message ?? `HTTP ${healthRes.statusCode}`;
+      if (!healthRes.ok) {
+        healthError = healthRes.message ?? `HTTP ${healthRes.statusCode}`;
+        if (!lastError) {
+          lastError = healthError;
+        }
       }
     } catch (err) {
       healthy = false;
       const msg = err instanceof Error ? err.message : "healthCheck threw";
+      healthError = msg;
       lastError = lastError ?? msg;
     }
 
@@ -550,24 +617,38 @@ export class PluginRunner {
       }
     }
 
-    await this.repo.updateAccountState(account.id, {
+    const patch: AccountStatePatch = {
       balanceMicro,
       status: nextStatus,
-      lastCheckinAt: new Date(tsMs),
       lastError,
-    });
+    };
+    if (shouldUpdateLastCheckin) {
+      patch.lastCheckinAt = new Date(tsMs);
+    }
+    await this.repo.updateAccountState(account.id, patch);
+
+    let availabilityReason = reason ?? (lastError ? lastError : null);
+    if (healthy === false) {
+      const healthMsg = healthError ?? "health check failed";
+      if (!availabilityReason) {
+        availabilityReason = healthMsg;
+      } else if (!availabilityReason.includes(healthMsg)) {
+        availabilityReason = `${availabilityReason}; health_check_failed: ${healthMsg}`;
+      }
+    }
 
     const availability: AccountAvailability = {
       status: nextStatus,
-      reason: reason ?? (lastError ? lastError : null),
+      reason: availabilityReason,
       balance_micro: balanceMicro !== null ? bigintToSafeInt(balanceMicro) : null,
       circuit_open_until_ms: null,
     };
     await this.publisher.setAccountAvailability(account.id, availability);
+    const version = await this.versionCounter();
     await this.publisher.publishInvalidate({
       event: "account_availability",
       entity_id: account.id,
-      version: this.versionCounter(),
+      version,
       ts_ms: tsMs,
     });
 
@@ -587,17 +668,35 @@ export class PluginRunner {
 
   async runOnce(signal?: AbortSignal): Promise<AccountCycleOutcome[]> {
     const accounts = await this.repo.listAccounts();
-    const outcomes: AccountCycleOutcome[] = [];
-    for (const account of accounts) {
-      if (signal?.aborted) {
-        break;
-      }
-      if (account.status === "disabled") {
-        continue;
-      }
-      outcomes.push(await this.runAccountCycle(account, signal));
+    const activeAccounts = accounts.filter(
+      (account) => account.status !== "disabled",
+    );
+    if (activeAccounts.length === 0 || signal?.aborted) {
+      return [];
     }
-    return outcomes;
+
+    const outcomes: Array<AccountCycleOutcome | undefined> = new Array(
+      activeAccounts.length,
+    );
+    let nextIndex = 0;
+    const workerCount = Math.min(this.concurrency, activeAccounts.length);
+
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!signal?.aborted) {
+        const currentIndex = nextIndex;
+        nextIndex += 1;
+        if (currentIndex >= activeAccounts.length) {
+          break;
+        }
+        const account = activeAccounts[currentIndex]!;
+        outcomes[currentIndex] = await this.runAccountCycle(account, signal);
+      }
+    });
+
+    await Promise.all(workers);
+    return outcomes.filter(
+      (outcome): outcome is AccountCycleOutcome => outcome !== undefined,
+    );
   }
 
   startScheduler(): void {

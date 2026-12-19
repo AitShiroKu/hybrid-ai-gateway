@@ -86,6 +86,7 @@ export interface CompleteOrderResult {
 
 export interface BillingRepository {
   getTeamBalanceMicro(teamId: string): Promise<bigint>;
+  listAllTeamBalances?(): Promise<Array<{ teamId: string; balanceMicro: bigint }>>;
   listLedgerEntries(
     teamId: string,
     limit: number,
@@ -248,6 +249,23 @@ export class PostgresBillingRepository implements BillingRepository {
       teamId,
     );
     return account.balanceMicro;
+  }
+
+  async listAllTeamBalances(): Promise<
+    Array<{ teamId: string; balanceMicro: bigint }>
+  > {
+    const rows = await this.sql<
+      { team_id: string; balance_micro: string | bigint }[]
+    >`
+      SELECT team_id, balance_micro
+      FROM credit_accounts
+      WHERE account_type = 'team_liability'
+        AND team_id IS NOT NULL
+    `;
+    return rows.map((r) => ({
+      teamId: r.team_id,
+      balanceMicro: BigInt(r.balance_micro),
+    }));
   }
 
   async listLedgerEntries(

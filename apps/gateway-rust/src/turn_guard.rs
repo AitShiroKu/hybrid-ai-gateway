@@ -31,22 +31,31 @@ pub fn resolve_effective_policy<'a>(
     vkey_override.or(pool_policy)
 }
 
+fn is_non_system_role(item: &Value) -> bool {
+    !matches!(
+        item.get("role").and_then(|v| v.as_str()),
+        Some("system") | Some("developer")
+    )
+}
+
 pub fn count_turns(protocol: Protocol, payload: &Value) -> u32 {
     match protocol {
         Protocol::OpenaiChat => payload
             .get("messages")
             .and_then(|v| v.as_array())
-            .map(|a| a.len() as u32)
+            .map(|a| a.iter().filter(|m| is_non_system_role(m)).count() as u32)
             .unwrap_or(0),
         Protocol::OpenaiResponses => match payload.get("input") {
-            Some(Value::Array(items)) => items.len() as u32,
+            Some(Value::Array(items)) => {
+                items.iter().filter(|m| is_non_system_role(m)).count() as u32
+            }
             Some(Value::String(_)) => 1,
             _ => 0,
         },
         Protocol::AnthropicMessages => payload
             .get("messages")
             .and_then(|v| v.as_array())
-            .map(|a| a.len() as u32)
+            .map(|a| a.iter().filter(|m| is_non_system_role(m)).count() as u32)
             .unwrap_or(0),
     }
 }
@@ -64,18 +73,31 @@ pub async fn maybe_compact(
     policy: Option<&TurnGuardPolicy>,
     payload: Value,
 ) -> Result<TurnGuardOutcome, GatewayError> {
-    let turns_before = count_turns(protocol, &payload);
     let Some(policy) = policy else {
         return Ok(TurnGuardOutcome {
             payload,
             triggered: false,
-            turns_before,
-            turns_after: turns_before,
+            turns_before: 0,
+            turns_after: 0,
         });
     };
 
-    let serialized_len = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0);
-    let est_tokens = estimate_input_tokens_from_bytes(serialized_len);
+    if !policy.enabled {
+        return Ok(TurnGuardOutcome {
+            payload,
+            triggered: false,
+            turns_before: 0,
+            turns_after: 0,
+        });
+    }
+
+    let turns_before = count_turns(protocol, &payload);
+    let est_tokens = if turns_before > policy.max_turns {
+        0
+    } else {
+        let serialized_len = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0);
+        estimate_input_tokens_from_bytes(serialized_len)
+    };
 
     if !should_trigger(policy, turns_before, est_tokens) {
         return Ok(TurnGuardOutcome {

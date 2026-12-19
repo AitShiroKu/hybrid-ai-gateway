@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -5,7 +6,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use url::Url;
 
 use crate::error::GatewayError;
-use crate::types::{mask_proxy_url, PoolAccountSnapshot};
+use crate::types::{mask_proxy_url, PoolAccountSnapshot, PoolsSnapshot};
 
 /// Validates an upstream account base URL before dispatch.
 /// Allows `https://` unconditionally, and `http://` only for loopback addresses
@@ -72,6 +73,31 @@ struct ClientCacheKey {
     extra_headers_fingerprint: String,
 }
 
+fn normalize_proxy_url(proxy_url: Option<&str>) -> Option<String> {
+    proxy_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extra_headers_fingerprint(extra_headers: &HashMap<String, String>) -> String {
+    let mut header_pairs: Vec<(&String, &String)> = extra_headers.iter().collect();
+    header_pairs.sort_by(|a, b| a.0.cmp(b.0));
+    header_pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn build_cache_key(account: &PoolAccountSnapshot) -> ClientCacheKey {
+    ClientCacheKey {
+        account_id: account.id.clone(),
+        proxy_url: normalize_proxy_url(account.proxy_url.as_deref()),
+        extra_headers_fingerprint: extra_headers_fingerprint(&account.extra_headers),
+    }
+}
+
 /// Isolated per-account HTTP client pool.
 /// Every account gets its own `reqwest::Client` keyed by `(account_id, proxy_url)`,
 /// so connection pools, TLS sessions, and proxies NEVER leak across accounts.
@@ -109,27 +135,7 @@ impl ProxyClientPool {
         &self,
         account: &PoolAccountSnapshot,
     ) -> Result<reqwest::Client, GatewayError> {
-        let normalized_proxy = account
-            .proxy_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        // Compute deterministic fingerprint of extra_headers so updates rebuild client cleanly
-        let mut header_pairs: Vec<(&String, &String)> = account.extra_headers.iter().collect();
-        header_pairs.sort_by(|a, b| a.0.cmp(b.0));
-        let extra_headers_fingerprint = header_pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        let key = ClientCacheKey {
-            account_id: account.id.clone(),
-            proxy_url: normalized_proxy.clone(),
-            extra_headers_fingerprint,
-        };
+        let key = build_cache_key(account);
 
         if let Some(existing) = self.clients.get(&key) {
             return Ok(existing.clone());
@@ -137,7 +143,7 @@ impl ProxyClientPool {
 
         let client = build_account_client(
             account,
-            normalized_proxy.as_deref(),
+            key.proxy_url.as_deref(),
             self.default_timeout,
         )?;
         self.clients.insert(key, client.clone());
@@ -148,6 +154,17 @@ impl ProxyClientPool {
     pub fn evict_account(&self, account_id: &str) {
         self.clients.retain(|k, _| k.account_id != account_id);
     }
+
+    /// Evicts any cached client whose `(account_id, proxy_url, extra_headers_fingerprint)`
+    /// is no longer present in the accepted pools snapshot.
+    pub fn evict_stale_for_snapshot(&self, snap: &PoolsSnapshot) {
+        let active_keys: HashSet<ClientCacheKey> = snap
+            .pools
+            .iter()
+            .flat_map(|p| p.accounts.iter().map(build_cache_key))
+            .collect();
+        self.clients.retain(|k, _| active_keys.contains(k));
+    }
 }
 
 fn build_account_client(
@@ -156,8 +173,8 @@ fn build_account_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, GatewayError> {
     let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(timeout)
         .pool_max_idle_per_host(8);
 
     if let Some(raw_proxy) = proxy_url {
