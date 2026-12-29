@@ -884,6 +884,28 @@ fn proxy_client_isolation_and_fail_closed_validation() {
 
 #[tokio::test]
 async fn turn_guard_threshold_contract_and_failure_modes() {
+    assert_eq!(TurnGuardStrategy::default(), TurnGuardStrategy::HeadTail);
+    assert_eq!(
+        TurnGuardOnFailure::default(),
+        TurnGuardOnFailure::Passthrough
+    );
+    assert_eq!(
+        serde_json::to_value(TurnGuardStrategy::default()).unwrap(),
+        json!("head_tail")
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnGuardStrategy>(json!("head_tail")).unwrap(),
+        TurnGuardStrategy::HeadTail
+    );
+    assert_eq!(
+        serde_json::to_value(TurnGuardOnFailure::default()).unwrap(),
+        json!("passthrough")
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnGuardOnFailure>(json!("passthrough")).unwrap(),
+        TurnGuardOnFailure::Passthrough
+    );
+
     let calls = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&calls);
     let tg_app = Router::new().route(
@@ -1152,8 +1174,10 @@ async fn e2e_failover_429_cross_protocol_sse_and_telemetry() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
     let gw_url = spawn_axum(build_router(state)).await;
     let http = reqwest::Client::new();
@@ -1331,10 +1355,12 @@ async fn e2e_responses_to_anthropic_and_turn_guard_reject_releases_hold() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
-    cfg.control_plane_url = tg_url;
-    cfg.internal_service_secret = "tok".to_string();
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        control_plane_url: tg_url,
+        internal_service_secret: "tok".to_string(),
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
     let gw_url = spawn_axum(build_router(state)).await;
     let http = reqwest::Client::new();
@@ -1462,9 +1488,11 @@ async fn list_models_does_not_lock_out_half_open_account() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.circuit_failure_threshold = 1;
-    cfg.circuit_cooldown_ms = 1_000;
+    let cfg = GatewayConfig {
+        circuit_failure_threshold: 1,
+        circuit_cooldown_ms: 1_000,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget, sticky, telemetry);
 
     // Trip circuit into Open, then simulate cooldown elapsed (HalfOpen)
@@ -1703,10 +1731,12 @@ async fn e2e_stream_disconnect_settles_estimates_and_releases_half_open_probe() 
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
-    cfg.circuit_failure_threshold = 1;
-    cfg.circuit_cooldown_ms = 1_000;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        circuit_failure_threshold: 1,
+        circuit_cooldown_ms: 1_000,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
 
     // Put account into HalfOpen before streaming request
@@ -1842,9 +1872,11 @@ async fn e2e_failover_401_402_403_v1_dedup_anthropic_beta_stream_opts_and_max_ou
         let sticky = Arc::new(InMemoryStickyStore::new());
         let telemetry = Arc::new(InMemoryUsageSink::new());
 
-        let mut cfg = GatewayConfig::default();
-        cfg.allow_insecure_upstream_http = true;
-        cfg.circuit_failure_threshold = 1;
+        let cfg = GatewayConfig {
+            allow_insecure_upstream_http: true,
+            circuit_failure_threshold: 1,
+            ..Default::default()
+        };
         let state = AppState::new(cfg, cache, budget, sticky, telemetry.clone());
         let gw_url = spawn_axum(build_router(state.clone())).await;
 
@@ -1939,8 +1971,10 @@ async fn e2e_failover_401_402_403_v1_dedup_anthropic_beta_stream_opts_and_max_ou
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget, sticky, telemetry);
     let gw_url = spawn_axum(build_router(state)).await;
 
@@ -2003,9 +2037,11 @@ async fn e2e_invalid_upstream_json_emits_usage_and_records_failure() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
-    cfg.circuit_failure_threshold = 1;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        circuit_failure_threshold: 1,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
     let gw_url = spawn_axum(build_router(state.clone())).await;
 

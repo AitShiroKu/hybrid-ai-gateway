@@ -126,31 +126,21 @@ pub enum RoutingStrategy {
     StickyHash,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnGuardStrategy {
     SlidingWindow,
+    #[default]
     HeadTail,
     SummarizeStub,
 }
 
-impl Default for TurnGuardStrategy {
-    fn default() -> Self {
-        Self::HeadTail
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnGuardOnFailure {
+    #[default]
     Passthrough,
     Reject,
-}
-
-impl Default for TurnGuardOnFailure {
-    fn default() -> Self {
-        Self::Passthrough
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

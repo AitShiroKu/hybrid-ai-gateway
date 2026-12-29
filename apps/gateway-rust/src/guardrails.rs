@@ -93,7 +93,7 @@ pub fn validate_luhn(candidate: &str) -> bool {
         sum += val;
         double = !double;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 pub fn redact_sensitive_text(input: &str) -> (String, bool) {
