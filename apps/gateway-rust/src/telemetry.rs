@@ -9,6 +9,8 @@ use crate::types::{Protocol, UsageStreamEvent, STREAM_USAGE_EVENTS};
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 const MAX_SSE_LINE_BUF: usize = 1_048_576;
+const MAX_RETAINED_LINE_BUF_CAP: usize = 8_192;
+const INITIAL_LINE_BUF_CAP: usize = 512;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtractedUsage {
@@ -126,7 +128,7 @@ impl InFlightUsageExtractor {
     pub fn new(protocol: Protocol) -> Self {
         Self {
             protocol,
-            line_buf: Vec::with_capacity(512),
+            line_buf: Vec::with_capacity(INITIAL_LINE_BUF_CAP),
             usage: ExtractedUsage::default(),
             anthropic_uncached_in: 0,
             anthropic_cache_read: 0,
@@ -136,12 +138,22 @@ impl InFlightUsageExtractor {
         }
     }
 
+    /// Returns the current heap capacity of the internal SSE line buffer.
+    pub fn line_buf_capacity(&self) -> usize {
+        self.line_buf.capacity()
+    }
+
     pub fn feed_chunk(&mut self, chunk: &[u8]) {
         for &b in chunk {
             if b == b'\n' {
                 if !self.overflowed_line {
-                    let line = std::mem::take(&mut self.line_buf);
+                    let mut line = std::mem::take(&mut self.line_buf);
                     self.process_line(&line);
+                    line.clear();
+                    if line.capacity() > MAX_RETAINED_LINE_BUF_CAP {
+                        line.shrink_to(INITIAL_LINE_BUF_CAP);
+                    }
+                    self.line_buf = line;
                 } else {
                     self.line_buf.clear();
                     self.overflowed_line = false;
@@ -153,6 +165,7 @@ impl InFlightUsageExtractor {
                     self.line_buf.push(b);
                 } else {
                     self.line_buf.clear();
+                    self.line_buf.shrink_to(INITIAL_LINE_BUF_CAP);
                     self.overflowed_line = true;
                 }
             }
@@ -161,8 +174,13 @@ impl InFlightUsageExtractor {
 
     pub fn finish(&mut self) -> ExtractedUsage {
         if !self.overflowed_line && !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
+            let mut line = std::mem::take(&mut self.line_buf);
             self.process_line(&line);
+            line.clear();
+            if line.capacity() > MAX_RETAINED_LINE_BUF_CAP {
+                line.shrink_to(INITIAL_LINE_BUF_CAP);
+            }
+            self.line_buf = line;
         }
         self.usage.normalize();
         self.usage.clone()

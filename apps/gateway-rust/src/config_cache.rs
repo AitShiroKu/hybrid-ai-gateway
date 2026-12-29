@@ -179,7 +179,7 @@ pub struct ConfigCache {
     store: Arc<dyn ConfigStore>,
     vkeys: DashMap<String, VirtualKeyCache>,
     account_avail: DashMap<String, AccountAvailability>,
-    pools: tokio::sync::RwLock<PoolsSnapshot>,
+    pools: tokio::sync::RwLock<Arc<PoolsSnapshot>>,
     client_pool: RwLock<Option<Arc<ProxyClientPool>>>,
 }
 
@@ -189,7 +189,7 @@ impl ConfigCache {
             store,
             vkeys: DashMap::new(),
             account_avail: DashMap::new(),
-            pools: tokio::sync::RwLock::new(PoolsSnapshot::default()),
+            pools: tokio::sync::RwLock::new(Arc::new(PoolsSnapshot::default())),
             client_pool: RwLock::new(None),
         }
     }
@@ -206,8 +206,8 @@ impl ConfigCache {
         self.pools.read().await.version
     }
 
-    pub async fn get_pools_snapshot(&self) -> PoolsSnapshot {
-        self.pools.read().await.clone()
+    pub async fn get_pools_snapshot(&self) -> Arc<PoolsSnapshot> {
+        Arc::clone(&*self.pools.read().await)
     }
 
     pub async fn get_vkey(&self, key_hash: &str) -> Option<VirtualKeyCache> {
@@ -249,7 +249,7 @@ impl ConfigCache {
                 if let Some(pool) = self.client_pool.read().unwrap().clone() {
                     pool.evict_stale_for_snapshot(&snap);
                 }
-                *pools = snap;
+                *pools = Arc::new(snap);
             }
             for id in account_ids {
                 self.reload_account_availability(&id).await;
