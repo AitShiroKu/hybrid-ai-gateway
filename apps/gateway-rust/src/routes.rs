@@ -34,6 +34,66 @@ use crate::types::{
     now_epoch_ms, GuardrailAction, ModelPricingMicro, Protocol, UsageStreamEvent,
 };
 
+pub const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_UPSTREAM_ERROR_BYTES: usize = 64 * 1024;
+const MAX_INITIAL_RESPONSE_RESERVE_BYTES: usize = 64 * 1024;
+
+enum BoundedReadError {
+    TooLarge,
+    Transport(reqwest::Error),
+}
+
+async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(BoundedReadError::TooLarge);
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|len| len.min(MAX_INITIAL_RESPONSE_RESERVE_BYTES as u64) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(BoundedReadError::Transport)?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedReadError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) async fn read_bounded_lossy_text(resp: reqwest::Response, max_bytes: usize) -> String {
+    let initial_cap = resp
+        .content_length()
+        .map(|len| len.min(max_bytes as u64) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        match chunk_res {
+            Ok(chunk) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= max_bytes {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 pub async fn health(State(state): State<AppState>) -> Json<Value> {
     let redis_ok = state.cache.ping_store().await;
     let version = state.cache.snapshot_version().await;
@@ -378,7 +438,7 @@ async fn handle_inference(
     );
 
     // Conservative integer pre-auth budget hold
-    let serialized_len = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(body.len());
+    let serialized_len = turn_guard::serialized_json_len(&payload).unwrap_or(body.len());
     let est_input_tokens = estimate_input_tokens_from_bytes(serialized_len);
     let mut est_output_tokens = payload
         .get("max_output_tokens")
@@ -580,9 +640,9 @@ async fn handle_inference(
                         created_at_ms,
                     );
                 } else {
-                    let resp_bytes = match upstream_resp.bytes().await {
+                    let resp_bytes = match read_bounded_bytes(upstream_resp, MAX_UPSTREAM_JSON_BYTES).await {
                         Ok(b) => b,
-                        Err(e) => {
+                        Err(BoundedReadError::Transport(e)) => {
                             probe_guard.disarm();
                             state
                                 .router
@@ -594,6 +654,52 @@ async fn handle_inference(
                                 message: format!("failed reading upstream body: {e}"),
                             });
                             continue;
+                        }
+                        Err(BoundedReadError::TooLarge) => {
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            probe_guard.disarm();
+                            state
+                                .router
+                                .circuit_breaker
+                                .record_failure(&cand.account.id, now_epoch_ms());
+                            let _ = hold_guard.settle(0).await;
+                            emit_event(
+                                state.telemetry.as_ref(),
+                                UsageStreamEvent {
+                                    request_id,
+                                    hold_id,
+                                    team_id: vkey.team_id,
+                                    virtual_key_id: vkey.id,
+                                    pool_id: pool.id,
+                                    upstream_account_id: cand.account.id.clone(),
+                                    client_protocol,
+                                    upstream_protocol: cand.account.protocol,
+                                    model_requested,
+                                    model_served: String::new(),
+                                    status_code: StatusCode::BAD_GATEWAY.as_u16(),
+                                    input_tokens: 0,
+                                    cached_tokens: 0,
+                                    output_tokens: 0,
+                                    estimated_hold_micro: hold_amount_micro,
+                                    actual_cost_micro: 0,
+                                    latency_ms,
+                                    ttft_ms: None,
+                                    turn_guard_triggered: tg_outcome.triggered,
+                                    turn_guard_turns_before: tg_outcome.turns_before,
+                                    turn_guard_turns_after: tg_outcome.turns_after,
+                                    guardrail_action,
+                                    error_code: "UPSTREAM_RESPONSE_TOO_LARGE".to_string(),
+                                    created_at_ms,
+                                },
+                            )
+                            .await;
+                            return GatewayError::bad_gateway(
+                                "UPSTREAM_RESPONSE_TOO_LARGE",
+                                format!(
+                                    "upstream response exceeded maximum allowed size of {MAX_UPSTREAM_JSON_BYTES} bytes"
+                                ),
+                            )
+                            .into_protocol_response(client_protocol);
                         }
                     };
                     let latency_ms = started.elapsed().as_millis() as u64;
@@ -945,7 +1051,7 @@ async fn try_dispatch_candidate(
                     | StatusCode::FORBIDDEN
             ) || status.is_server_error()
             {
-                let text = resp.text().await.unwrap_or_default();
+                let text = read_bounded_lossy_text(resp, MAX_UPSTREAM_ERROR_BYTES).await;
                 let code = match status {
                     StatusCode::TOO_MANY_REQUESTS => "UPSTREAM_RATE_LIMITED",
                     StatusCode::UNAUTHORIZED => "UPSTREAM_UNAUTHORIZED",
@@ -959,7 +1065,7 @@ async fn try_dispatch_candidate(
                     message: redact_for_log(&text),
                 })
             } else {
-                let text = resp.text().await.unwrap_or_default();
+                let text = read_bounded_lossy_text(resp, MAX_UPSTREAM_ERROR_BYTES).await;
                 DispatchResult::FatalError {
                     status,
                     error: GatewayError::Upstream {

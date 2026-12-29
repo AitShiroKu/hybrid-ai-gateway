@@ -6,7 +6,28 @@ use serde_json::{json, Value};
 use crate::budget::estimate_input_tokens_from_bytes;
 use crate::error::GatewayError;
 use crate::guardrails::redact_for_log;
+use crate::routes::{read_bounded_lossy_text, MAX_UPSTREAM_ERROR_BYTES};
 use crate::types::{Protocol, TurnGuardOnFailure, TurnGuardPolicy};
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Computes the exact serialized JSON byte length without allocating a buffer.
+pub fn serialized_json_len(value: &Value) -> Option<usize> {
+    let mut writer = CountingWriter(0);
+    serde_json::to_writer(&mut writer, value).ok()?;
+    Some(writer.0)
+}
 
 #[derive(Debug, Clone)]
 pub struct TurnGuardOutcome {
@@ -95,7 +116,7 @@ pub async fn maybe_compact(
     let est_tokens = if turns_before > policy.max_turns {
         0
     } else {
-        let serialized_len = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0);
+        let serialized_len = serialized_json_len(&payload).unwrap_or(0);
         estimate_input_tokens_from_bytes(serialized_len)
     };
 
@@ -151,7 +172,7 @@ pub async fn maybe_compact(
         },
         Ok(resp) => {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_bounded_lossy_text(resp, MAX_UPSTREAM_ERROR_BYTES).await;
             handle_failure(
                 policy.on_failure,
                 payload,

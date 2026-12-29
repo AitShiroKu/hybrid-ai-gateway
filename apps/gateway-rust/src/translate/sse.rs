@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 use crate::translate::{CanonicalStopReason, CanonicalStreamEvent, CanonicalUsage};
 use crate::types::Protocol;
 
+const MAX_SSE_LINE_BUF: usize = 1_048_576;
+const MAX_RETAINED_LINE_BUF_CAP: usize = 8_192;
+const INITIAL_LINE_BUF_CAP: usize = 512;
+
 struct ResponsesToolItem {
     index: usize,
     id: String,
@@ -18,6 +22,7 @@ pub struct SseTranslator {
     from: Protocol,
     to: Protocol,
     line_buf: Vec<u8>,
+    overflowed_line: bool,
     current_event: Option<String>,
     message_id: String,
     model: String,
@@ -51,7 +56,8 @@ impl SseTranslator {
         Self {
             from,
             to,
-            line_buf: Vec::with_capacity(512),
+            line_buf: Vec::with_capacity(INITIAL_LINE_BUF_CAP),
+            overflowed_line: false,
             current_event: None,
             message_id: "msg_gw".to_string(),
             model: String::new(),
@@ -80,6 +86,11 @@ impl SseTranslator {
         }
     }
 
+    /// Returns the current heap capacity of the internal SSE line buffer.
+    pub fn line_buf_capacity(&self) -> usize {
+        self.line_buf.capacity()
+    }
+
     /// Translates an incoming SSE byte chunk into zero or more outgoing SSE bytes.
     pub fn feed_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
         if self.from == self.to {
@@ -88,12 +99,29 @@ impl SseTranslator {
         let mut out = Vec::new();
         for &b in chunk {
             if b == b'\n' {
-                let line = std::mem::take(&mut self.line_buf);
-                self.process_line(&line, &mut out);
+                if !self.overflowed_line {
+                    let mut line = std::mem::take(&mut self.line_buf);
+                    self.process_line(&line, &mut out);
+                    line.clear();
+                    if line.capacity() > MAX_RETAINED_LINE_BUF_CAP {
+                        line.shrink_to(INITIAL_LINE_BUF_CAP);
+                    }
+                    self.line_buf = line;
+                } else {
+                    self.line_buf.clear();
+                    self.current_event = None;
+                    self.overflowed_line = false;
+                }
             } else if b == b'\r' {
                 continue;
-            } else {
-                self.line_buf.push(b);
+            } else if !self.overflowed_line {
+                if self.line_buf.len() < MAX_SSE_LINE_BUF {
+                    self.line_buf.push(b);
+                } else {
+                    self.line_buf.clear();
+                    self.line_buf.shrink_to(INITIAL_LINE_BUF_CAP);
+                    self.overflowed_line = true;
+                }
             }
         }
         out
@@ -105,9 +133,14 @@ impl SseTranslator {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
+        if !self.overflowed_line && !self.line_buf.is_empty() {
+            let mut line = std::mem::take(&mut self.line_buf);
             self.process_line(&line, &mut out);
+            line.clear();
+            if line.capacity() > MAX_RETAINED_LINE_BUF_CAP {
+                line.shrink_to(INITIAL_LINE_BUF_CAP);
+            }
+            self.line_buf = line;
         }
         if !self.finished_emitted && self.started_emitted {
             let stop = if self.saw_tool_call

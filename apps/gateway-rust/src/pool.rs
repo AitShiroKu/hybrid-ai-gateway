@@ -104,23 +104,12 @@ impl StickyStore for InMemoryStickyStore {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct CircuitEntry {
     consecutive_failures: u32,
     open_until_ms: Option<i64>,
     half_open_in_flight: bool,
     avg_latency_ms: u64,
-}
-
-impl Default for CircuitEntry {
-    fn default() -> Self {
-        Self {
-            consecutive_failures: 0,
-            open_until_ms: None,
-            half_open_in_flight: false,
-            avg_latency_ms: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

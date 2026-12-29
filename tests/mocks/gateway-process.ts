@@ -2,7 +2,43 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import { resolve } from "node:path";
 
-const DEFAULT_BINARY = resolve(import.meta.dir, "../../target/debug/gateway-rust");
+const REPO_ROOT = resolve(import.meta.dir, "../..");
+const DEFAULT_BINARY = resolve(REPO_ROOT, "target/debug/gateway-rust");
+
+/**
+ * Resolves the `gateway-rust` binary path in priority order:
+ * `GATEWAY_RUST_BINARY`, `<CARGO_TARGET_DIR>/debug/gateway-rust`, then
+ * `<repo>/target/debug/gateway-rust`.
+ */
+export function resolveGatewayBinaryPath(
+  env: Record<string, string | undefined> = process.env,
+  fileExists: (path: string) => boolean = existsSync,
+): string {
+  const candidates = new Set<string>();
+
+  const explicitBinary = env.GATEWAY_RUST_BINARY?.trim();
+  if (explicitBinary) {
+    candidates.add(resolve(REPO_ROOT, explicitBinary));
+  }
+
+  const cargoTargetDir = env.CARGO_TARGET_DIR?.trim();
+  if (cargoTargetDir) {
+    candidates.add(resolve(REPO_ROOT, cargoTargetDir, "debug/gateway-rust"));
+  }
+
+  candidates.add(DEFAULT_BINARY);
+
+  const orderedCandidates = [...candidates];
+  for (const candidate of orderedCandidates) {
+    if (fileExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    `gateway-rust binary missing (checked: ${orderedCandidates.join(", ")}). Run 'cargo build -p gateway-rust' first.`,
+  );
+}
 
 async function allocateFreePort(): Promise<number> {
   return new Promise<number>((resolvePort, reject) => {
@@ -37,23 +73,19 @@ export interface StartGatewayOptions {
 }
 
 /**
- * Spawns the real compiled `target/debug/gateway-rust` binary on an ephemeral port
+ * Spawns the real compiled `gateway-rust` binary on an ephemeral port
  * and waits until `GET /health` reports `redis: "ok"`.
  */
 export async function startGatewayProcess(
   options: StartGatewayOptions,
 ): Promise<GatewayProcessHandle> {
-  if (!existsSync(DEFAULT_BINARY)) {
-    throw new Error(
-      `gateway-rust binary missing at ${DEFAULT_BINARY}. Run 'cargo build -p gateway-rust' first.`,
-    );
-  }
+  const binaryPath = resolveGatewayBinaryPath({ ...process.env, ...options.env });
 
   const port = await allocateFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const stderrLines: string[] = [];
 
-  const proc = Bun.spawn([DEFAULT_BINARY], {
+  const proc = Bun.spawn([binaryPath], {
     env: {
       ...process.env,
       GATEWAY_HOST: "127.0.0.1",

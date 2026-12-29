@@ -25,6 +25,7 @@ use gateway_rust::{
         InMemoryStickyStore, PoolRouter, StickyStore,
     },
     proxy_clients::{validate_proxy_url, validate_upstream_url, ProxyClientPool},
+    routes::{MAX_UPSTREAM_ERROR_BYTES, MAX_UPSTREAM_JSON_BYTES},
     state::AppState,
     telemetry::{InMemoryUsageSink, InFlightUsageExtractor},
     translate::{sse::SseTranslator, translate_request, translate_response},
@@ -884,6 +885,28 @@ fn proxy_client_isolation_and_fail_closed_validation() {
 
 #[tokio::test]
 async fn turn_guard_threshold_contract_and_failure_modes() {
+    assert_eq!(TurnGuardStrategy::default(), TurnGuardStrategy::HeadTail);
+    assert_eq!(
+        TurnGuardOnFailure::default(),
+        TurnGuardOnFailure::Passthrough
+    );
+    assert_eq!(
+        serde_json::to_value(TurnGuardStrategy::default()).unwrap(),
+        json!("head_tail")
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnGuardStrategy>(json!("head_tail")).unwrap(),
+        TurnGuardStrategy::HeadTail
+    );
+    assert_eq!(
+        serde_json::to_value(TurnGuardOnFailure::default()).unwrap(),
+        json!("passthrough")
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnGuardOnFailure>(json!("passthrough")).unwrap(),
+        TurnGuardOnFailure::Passthrough
+    );
+
     let calls = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&calls);
     let tg_app = Router::new().route(
@@ -1152,8 +1175,10 @@ async fn e2e_failover_429_cross_protocol_sse_and_telemetry() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
     let gw_url = spawn_axum(build_router(state)).await;
     let http = reqwest::Client::new();
@@ -1331,10 +1356,12 @@ async fn e2e_responses_to_anthropic_and_turn_guard_reject_releases_hold() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
-    cfg.control_plane_url = tg_url;
-    cfg.internal_service_secret = "tok".to_string();
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        control_plane_url: tg_url,
+        internal_service_secret: "tok".to_string(),
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
     let gw_url = spawn_axum(build_router(state)).await;
     let http = reqwest::Client::new();
@@ -1462,9 +1489,11 @@ async fn list_models_does_not_lock_out_half_open_account() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.circuit_failure_threshold = 1;
-    cfg.circuit_cooldown_ms = 1_000;
+    let cfg = GatewayConfig {
+        circuit_failure_threshold: 1,
+        circuit_cooldown_ms: 1_000,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget, sticky, telemetry);
 
     // Trip circuit into Open, then simulate cooldown elapsed (HalfOpen)
@@ -1703,10 +1732,12 @@ async fn e2e_stream_disconnect_settles_estimates_and_releases_half_open_probe() 
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
-    cfg.circuit_failure_threshold = 1;
-    cfg.circuit_cooldown_ms = 1_000;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        circuit_failure_threshold: 1,
+        circuit_cooldown_ms: 1_000,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
 
     // Put account into HalfOpen before streaming request
@@ -1842,9 +1873,11 @@ async fn e2e_failover_401_402_403_v1_dedup_anthropic_beta_stream_opts_and_max_ou
         let sticky = Arc::new(InMemoryStickyStore::new());
         let telemetry = Arc::new(InMemoryUsageSink::new());
 
-        let mut cfg = GatewayConfig::default();
-        cfg.allow_insecure_upstream_http = true;
-        cfg.circuit_failure_threshold = 1;
+        let cfg = GatewayConfig {
+            allow_insecure_upstream_http: true,
+            circuit_failure_threshold: 1,
+            ..Default::default()
+        };
         let state = AppState::new(cfg, cache, budget, sticky, telemetry.clone());
         let gw_url = spawn_axum(build_router(state.clone())).await;
 
@@ -1939,8 +1972,10 @@ async fn e2e_failover_401_402_403_v1_dedup_anthropic_beta_stream_opts_and_max_ou
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget, sticky, telemetry);
     let gw_url = spawn_axum(build_router(state)).await;
 
@@ -2003,9 +2038,11 @@ async fn e2e_invalid_upstream_json_emits_usage_and_records_failure() {
     let sticky = Arc::new(InMemoryStickyStore::new());
     let telemetry = Arc::new(InMemoryUsageSink::new());
 
-    let mut cfg = GatewayConfig::default();
-    cfg.allow_insecure_upstream_http = true;
-    cfg.circuit_failure_threshold = 1;
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        circuit_failure_threshold: 1,
+        ..Default::default()
+    };
     let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
     let gw_url = spawn_axum(build_router(state.clone())).await;
 
@@ -2148,4 +2185,431 @@ fn sse_cross_protocol_dense_tool_indices_empty_id_anthropic_order_and_responses_
     assert_eq!(output[1]["call_id"], "call_real");
     assert_eq!(output[1]["name"], "do_it");
     assert_eq!(output[1]["arguments"], "{\"k\":2}");
+}
+
+// =============================================================================
+// 12. Hot-Path Allocation & Memory Bound Hardening Tests
+// =============================================================================
+
+#[tokio::test]
+async fn config_cache_get_pools_snapshot_shares_arc_and_replaces_on_valid_reload() {
+    let store = Arc::new(InMemoryConfigStore::new());
+    store.set_snapshot(PoolsSnapshot {
+        version: 1,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-arc".to_string(),
+            name: "arc".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![make_account(
+                "acct-arc-1",
+                Protocol::OpenaiChat,
+                "https://api.openai.com",
+                100,
+                100,
+                None,
+            )],
+        }],
+    });
+
+    let cache = ConfigCache::new(store.clone());
+    cache.warm_up().await;
+
+    let s1 = cache.get_pools_snapshot().await;
+    let s2 = cache.get_pools_snapshot().await;
+    assert!(Arc::ptr_eq(&s1, &s2));
+    assert_eq!(s1.version, 1);
+
+    // Stale PoolUpdated (version 0 < 1) must be ignored and keep the exact same Arc pointer
+    store.set_snapshot(PoolsSnapshot {
+        version: 0,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![],
+    });
+    cache
+        .handle_invalidation(&ConfigInvalidateEvent {
+            event: ConfigInvalidateEventType::PoolUpdated,
+            entity_id: None,
+            version: 0,
+            ts_ms: now_epoch_ms(),
+        })
+        .await;
+    let s3 = cache.get_pools_snapshot().await;
+    assert!(Arc::ptr_eq(&s1, &s3));
+    assert_eq!(s3.version, 1);
+
+    // Valid PoolUpdated (version 2 > 1) replaces the Arc pointer
+    store.set_snapshot(PoolsSnapshot {
+        version: 2,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-arc".to_string(),
+            name: "arc-v2".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![make_account(
+                "acct-arc-2",
+                Protocol::OpenaiChat,
+                "https://api.openai.com",
+                100,
+                100,
+                None,
+            )],
+        }],
+    });
+    cache
+        .handle_invalidation(&ConfigInvalidateEvent {
+            event: ConfigInvalidateEventType::PoolUpdated,
+            entity_id: None,
+            version: 2,
+            ts_ms: now_epoch_ms(),
+        })
+        .await;
+    let s4 = cache.get_pools_snapshot().await;
+    assert!(!Arc::ptr_eq(&s1, &s4));
+    assert_eq!(s4.version, 2);
+
+    let s5 = cache.get_pools_snapshot().await;
+    assert!(Arc::ptr_eq(&s4, &s5));
+}
+
+#[test]
+fn sse_translator_and_usage_extractor_bound_overflow_reuse_buf_and_recover() {
+    // 1. SseTranslator: normal frames reuse buffer capacity without dropping to 0
+    let mut tr = SseTranslator::new(Protocol::OpenaiResponses, Protocol::OpenaiChat);
+    let initial_cap = tr.line_buf_capacity();
+    assert!(initial_cap >= 512);
+
+    let start_frame = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_ov\",\"model\":\"gpt-4o\"}}\n\n"
+    );
+    let out = tr.feed_chunk(start_frame.as_bytes());
+    let start_text = String::from_utf8(out).unwrap();
+    assert!(start_text.contains("\"id\":\"r_ov\""));
+    assert_eq!(tr.line_buf_capacity(), initial_cap);
+
+    // 2. Inject a stale `event:` header followed by a >1 MiB newline-free line.
+    // The stale `event:` header MUST NOT leak to the subsequent data frame.
+    let mut out_after_overflow = Vec::new();
+    out_after_overflow.extend_from_slice(&tr.feed_chunk(b"event: response.output_text.delta\n"));
+
+    let big_line = vec![b'x'; 1_048_576 + 128];
+    out_after_overflow.extend_from_slice(&tr.feed_chunk(&big_line));
+    assert!(
+        tr.line_buf_capacity() <= 8_192,
+        "SseTranslator retained oversized capacity before newline: {}",
+        tr.line_buf_capacity()
+    );
+
+    // End the overflowed line with '\n', then send a data-only JSON without a `type` field.
+    // If `current_event` leaked, it would emit a delta containing "leaked".
+    out_after_overflow.extend_from_slice(&tr.feed_chunk(b"\ndata: {\"delta\":\"leaked\"}\n\n"));
+    assert!(
+        tr.line_buf_capacity() <= 8_192,
+        "SseTranslator retained oversized capacity after newline: {}",
+        tr.line_buf_capacity()
+    );
+    let leaked_text = String::from_utf8(out_after_overflow).unwrap();
+    assert!(!leaked_text.contains("leaked"));
+
+    // 3. Translator recovers and translates a subsequent valid frame
+    let valid_frame = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered\"}\n\n"
+    );
+    let rec_out = tr.feed_chunk(valid_frame.as_bytes());
+    let rec_text = String::from_utf8(rec_out).unwrap();
+    assert!(rec_text.contains("recovered"));
+
+    // 4. Overflow again with NO trailing newline before finish():
+    // finish() must discard the overflowed partial line AND still emit terminal MessageEnd.
+    assert!(tr.feed_chunk(&big_line).is_empty());
+    assert!(tr.line_buf_capacity() <= 8_192);
+    let tail = tr.finish();
+    let tail_text = String::from_utf8(tail).unwrap();
+    assert!(tail_text.contains("\"finish_reason\":\"stop\""));
+    assert!(tail_text.contains("data: [DONE]"));
+
+    // 5. InFlightUsageExtractor: normal frame reuses cap, >1 MiB line shrinks and recovers
+    let mut ex = InFlightUsageExtractor::new(Protocol::OpenaiChat);
+    let ex_initial_cap = ex.line_buf_capacity();
+    assert!(ex_initial_cap >= 512);
+    ex.feed_chunk(b"data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+    assert_eq!(ex.line_buf_capacity(), ex_initial_cap);
+    ex.feed_chunk(&big_line);
+    assert!(
+        ex.line_buf_capacity() <= 8_192,
+        "InFlightUsageExtractor retained oversized capacity: {}",
+        ex.line_buf_capacity()
+    );
+    ex.feed_chunk(
+        b"\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":7}}\n\n",
+    );
+    let u = ex.finish();
+    assert_eq!(u.input_tokens, 42);
+    assert_eq!(u.output_tokens, 7);
+    assert_eq!(u.model_served.as_deref(), Some("gpt-4o"));
+}
+
+#[test]
+fn turn_guard_serialized_json_len_matches_serde_to_vec() {
+    let cases = vec![
+        json!({}),
+        json!(null),
+        json!(true),
+        json!(1234567890123456789i64),
+        json!("hello \"world\"\n\t\\path"),
+        json!("unicode: สวัสดี 🦀 日本語"),
+        json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": ["text", {"nested": [1, 2, 3.5, false, null]}]},
+                {"role": "assistant", "content": "ok ✅"}
+            ]
+        }),
+    ];
+    for val in cases {
+        let expected = serde_json::to_vec(&val).unwrap().len();
+        assert_eq!(turn_guard::serialized_json_len(&val), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn e2e_upstream_response_too_large_content_length_and_chunked_release_hold() {
+    // 1. Raw TCP upstream advertising Content-Length > MAX_UPSTREAM_JSON_BYTES
+    let cl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cl_addr = cl_listener.local_addr().unwrap();
+    let cl_url = format!("http://{cl_addr}");
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut sock, _)) = cl_listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_UPSTREAM_JSON_BYTES + 1
+            );
+            let _ = sock.write_all(header.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    // 2. Chunked upstream streaming > MAX_UPSTREAM_JSON_BYTES without Content-Length
+    let chunked_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let chunk = Bytes::from(vec![b' '; 64 * 1024]);
+            let total_chunks = (MAX_UPSTREAM_JSON_BYTES / (64 * 1024)) + 2;
+            let s = stream::iter((0..total_chunks).map(move |_| Ok::<Bytes, std::io::Error>(chunk.clone())));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let chunked_url = spawn_axum(chunked_app).await;
+
+    for (acct_id, upstream_url) in [("acct-cl-big", cl_url), ("acct-chunk-big", chunked_url)] {
+        let store = Arc::new(InMemoryConfigStore::new());
+        let raw_key = "sk-gw-big";
+        let key_hash = hash_virtual_key(raw_key);
+        let vkey = make_vkey("vk-big", "team-big");
+        store.set_vkey(key_hash.clone(), vkey.clone());
+        store.set_snapshot(PoolsSnapshot {
+            version: 1,
+            generated_at_ms: now_epoch_ms(),
+            pools: vec![PoolSnapshotEntry {
+                id: "pool-big".to_string(),
+                name: "big".to_string(),
+                routing_strategy: RoutingStrategy::PriorityFailover,
+                sticky_ttl_seconds: 60,
+                turn_guard_policy: None,
+                accounts: vec![make_account(
+                    acct_id,
+                    Protocol::OpenaiChat,
+                    &upstream_url,
+                    100,
+                    100,
+                    None,
+                )],
+            }],
+        });
+
+        let cache = Arc::new(ConfigCache::new(store));
+        cache.warm_up().await;
+        let budget = Arc::new(InMemoryBudgetBackend::new());
+        budget.insert_vkey(key_hash, vkey);
+        budget.set_team_balance("team-big", 10_000_000);
+        let sticky = Arc::new(InMemoryStickyStore::new());
+        let telemetry = Arc::new(InMemoryUsageSink::new());
+
+        let cfg = GatewayConfig {
+            allow_insecure_upstream_http: true,
+            circuit_failure_threshold: 1,
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry.clone());
+        let gw_url = spawn_axum(build_router(state.clone())).await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("{gw_url}/v1/chat/completions"))
+            .bearer_auth(raw_key)
+            .json(&json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "case {acct_id}");
+        let err_json: Value = resp.json().await.unwrap();
+        assert_eq!(
+            err_json["error"]["code"], "UPSTREAM_RESPONSE_TOO_LARGE",
+            "case {acct_id}"
+        );
+        assert_eq!(budget.active_hold_count(), 0, "case {acct_id}");
+        assert_eq!(budget.get_team_balance("team-big").0, 10_000_000, "case {acct_id}");
+        assert_eq!(
+            state.router.circuit_breaker.state(acct_id, now_epoch_ms()),
+            CircuitState::Open,
+            "case {acct_id}"
+        );
+        let events = telemetry.events();
+        assert_eq!(events.len(), 1, "case {acct_id}");
+        assert_eq!(events[0].status_code, 502, "case {acct_id}");
+        assert_eq!(events[0].error_code, "UPSTREAM_RESPONSE_TOO_LARGE", "case {acct_id}");
+        assert_eq!(events[0].actual_cost_micro, 0, "case {acct_id}");
+    }
+}
+
+#[tokio::test]
+async fn e2e_oversized_utf8_upstream_error_body_and_turn_guard_error_are_truncated_safely() {
+    // Place a 4-byte UTF-8 sequence ("🦀") straddling the 64 KiB boundary:
+    // byte 0 at index 65534, byte 1 at 65535 (cut off), bytes 2..3 beyond 64 KiB.
+    let mut err_bytes = vec![b'e'; MAX_UPSTREAM_ERROR_BYTES - 2];
+    err_bytes.extend_from_slice("🦀".as_bytes());
+    err_bytes.extend_from_slice(&vec![b'z'; 16 * 1024]);
+    let shared_err = Bytes::from(err_bytes);
+    let err_for_upstream = shared_err.clone();
+    let err_for_tg = shared_err.clone();
+
+    let err_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let body = err_for_upstream.clone();
+            async move { (StatusCode::BAD_REQUEST, body) }
+        }),
+    );
+    let err_url = spawn_axum(err_app).await;
+
+    let store = Arc::new(InMemoryConfigStore::new());
+    let raw_key = "sk-gw-utf8err";
+    let key_hash = hash_virtual_key(raw_key);
+    let vkey = make_vkey("vk-u8", "team-u8");
+    store.set_vkey(key_hash.clone(), vkey.clone());
+    store.set_snapshot(PoolsSnapshot {
+        version: 1,
+        generated_at_ms: now_epoch_ms(),
+        pools: vec![PoolSnapshotEntry {
+            id: "pool-u8".to_string(),
+            name: "u8".to_string(),
+            routing_strategy: RoutingStrategy::PriorityFailover,
+            sticky_ttl_seconds: 60,
+            turn_guard_policy: None,
+            accounts: vec![make_account(
+                "acct-u8",
+                Protocol::OpenaiChat,
+                &err_url,
+                100,
+                100,
+                None,
+            )],
+        }],
+    });
+    let cache = Arc::new(ConfigCache::new(store));
+    cache.warm_up().await;
+    let budget = Arc::new(InMemoryBudgetBackend::new());
+    budget.insert_vkey(key_hash, vkey);
+    budget.set_team_balance("team-u8", 10_000_000);
+    let sticky = Arc::new(InMemoryStickyStore::new());
+    let telemetry = Arc::new(InMemoryUsageSink::new());
+
+    let cfg = GatewayConfig {
+        allow_insecure_upstream_http: true,
+        ..Default::default()
+    };
+    let state = AppState::new(cfg, cache, budget.clone(), sticky, telemetry);
+    let gw_url = spawn_axum(build_router(state)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{gw_url}/v1/chat/completions"))
+        .bearer_auth(raw_key)
+        .json(&json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err_json: Value = resp.json().await.unwrap();
+    assert_eq!(err_json["error"]["code"], "UPSTREAM_CLIENT_ERROR");
+    let msg = err_json["error"]["message"].as_str().unwrap();
+    assert!(!msg.contains('z'), "trailing bytes past 64 KiB must be truncated");
+    assert!(
+        msg.contains('\u{FFFD}'),
+        "split UTF-8 boundary must be replaced lossily"
+    );
+    assert!(msg.len() <= MAX_UPSTREAM_ERROR_BYTES + 64);
+    assert_eq!(budget.active_hold_count(), 0);
+
+    // Also verify turn_guard::maybe_compact truncates oversized multi-byte UTF-8 error bodies
+    let tg_app = Router::new().route(
+        "/internal/turn-guard/compact",
+        post(move || {
+            let body = err_for_tg.clone();
+            async move { (StatusCode::INTERNAL_SERVER_ERROR, body) }
+        }),
+    );
+    let tg_url = spawn_axum(tg_app).await;
+    let reject_policy = TurnGuardPolicy {
+        id: None,
+        name: None,
+        enabled: true,
+        max_turns: 1,
+        max_input_tokens: 100_000,
+        strategy: TurnGuardStrategy::HeadTail,
+        preserve_system_messages: true,
+        preserve_tool_pairs: true,
+        keep_head_turns: 1,
+        keep_tail_turns: 1,
+        on_failure: TurnGuardOnFailure::Reject,
+    };
+    let tg_err = turn_guard::maybe_compact(
+        &reqwest::Client::new(),
+        &tg_url,
+        "tok",
+        2000,
+        Protocol::OpenaiChat,
+        Some(&reject_policy),
+        json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]
+        }),
+    )
+    .await
+    .unwrap_err();
+    let tg_msg = tg_err.to_string();
+    assert!(!tg_msg.contains('z'), "turn-guard error body must be truncated");
+    assert!(
+        tg_msg.contains('\u{FFFD}'),
+        "turn-guard split UTF-8 boundary must be replaced lossily"
+    );
+    assert!(tg_msg.len() <= MAX_UPSTREAM_ERROR_BYTES + 512);
 }
